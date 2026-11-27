@@ -94,12 +94,16 @@ function isWindowsRenderer(window: Window | null | undefined): boolean {
   return /windows|win32|win64/iu.test(identity);
 }
 
-function windowsInstallerDownloadUrl(window: Window | null | undefined, version: string): string {
+function windowsInstallerDownloadUrl(
+  window: Window | null | undefined,
+  version: string,
+  repository: string,
+): string {
   const navigator = window?.navigator;
   const hints = navigator ? rendererUserAgentData(navigator) : undefined;
   const identity = `${hints?.architecture ?? ""} ${hints?.platform ?? ""} ${navigator?.platform ?? ""} ${navigator?.userAgent ?? ""}`;
   const architecture = /arm64|aarch64|\barm\b/iu.test(identity) ? "arm64" : "x64";
-  return `https://github.com/BytePioneer-AI/codex-host/releases/download/v${version}/codexhost-${version}-windows-${architecture}.exe`;
+  return `${repository}/releases/download/v${version}/codexhost-${version}-windows-${architecture}.exe`;
 }
 
 export const DEFAULT_RENDERER_SETTINGS_PAGE_IDS = [
@@ -637,15 +641,20 @@ function updatesPage(
           ? "settings-update-metadata__value--newer"
           : "";
         installationValue.textContent = installationLabel(result.installation, messages);
-        manualNpm.hidden = result.installation !== "npm";
+        const repository =
+          result.releaseNotesUrl?.split("/releases/tag/")[0] ?? CODEXHOST_GITHUB_REPOSITORY_URL;
+        const forkNpm =
+          result.installation === "npm" && repository !== CODEXHOST_GITHUB_REPOSITORY_URL;
+        manualNpm.hidden = result.installation !== "npm" || forkNpm;
         manualWindowsInstaller.hidden = !windows || result.installation !== "windows-installer";
-        releaseLink.hidden = windows;
+        releaseLink.hidden = windows && !forkNpm;
         manualTitle.hidden =
           windows && !["npm", "windows-installer"].includes(result.installation ?? "");
         if (windows && result.installation === "windows-installer" && result.latestVersion) {
           manualWindowsInstallerLink.href = windowsInstallerDownloadUrl(
             document.defaultView,
             result.latestVersion,
+            repository,
           );
         }
         if (result.releaseNotesUrl) releaseLink.href = result.releaseNotesUrl;
@@ -664,7 +673,12 @@ function updatesPage(
         panel.replaceChildren();
         setManualFallback(Boolean(result.error) || actionableStatus !== null);
         // Every state gets a status line; a bare button in an empty card reads as unfinished.
-        const inlineUpdate = !result.error && !actionableStatus && result.updateAvailable;
+        const inlineUpdate =
+          !result.error &&
+          !actionableStatus &&
+          !result.status?.serviceStopOutput &&
+          result.updateAvailable &&
+          result.installationAvailable;
         if (inlineUpdate) panel.dataset.inline = "";
         else delete panel.dataset.inline;
         panel.append(

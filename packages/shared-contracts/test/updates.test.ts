@@ -17,28 +17,31 @@ const status = {
 } as const;
 
 describe("update runtime contracts", () => {
-  it.each(["BytePioneer-AI", "yinwusaya"])("accepts bounded results from %s", (owner) => {
-    expect(
-      updateCheckResultSchema.parse({
-        currentVersion: "1.2.2",
+  it.each(["BytePioneer-AI/codex-host", "yinwusaya/codex-host", "yinwusaya/codex-host-fork"])(
+    "accepts bounded results from %s",
+    (repository) => {
+      expect(
+        updateCheckResultSchema.parse({
+          currentVersion: "1.2.2",
+          installation: "macos-dmg",
+          latestVersion: "1.2.3",
+          updateAvailable: true,
+          installationAvailable: true,
+          releaseNotes: "## Changes\n\n- Safer updates",
+          releaseNotesUrl: `https://github.com/${repository}/releases/tag/v1.2.3`,
+          status: null,
+          error: null,
+        }),
+      ).toMatchObject({
         installation: "macos-dmg",
         latestVersion: "1.2.3",
         updateAvailable: true,
-        installationAvailable: true,
-        releaseNotes: "## Changes\n\n- Safer updates",
-        releaseNotesUrl: `https://github.com/${owner}/codex-host/releases/tag/v1.2.3`,
-        status: null,
-        error: null,
-      }),
-    ).toMatchObject({
-      installation: "macos-dmg",
-      latestVersion: "1.2.3",
-      updateAvailable: true,
-    });
-    expect(updateStartResultSchema.parse({ status })).toEqual({ status });
-    expect(updateStatusResultSchema.parse({ status })).toEqual({ status });
-    expect(updateStatusResultSchema.parse({ status: null })).toEqual({ status: null });
-  });
+      });
+      expect(updateStartResultSchema.parse({ status })).toEqual({ status });
+      expect(updateStatusResultSchema.parse({ status })).toEqual({ status });
+      expect(updateStatusResultSchema.parse({ status: null })).toEqual({ status: null });
+    },
+  );
 
   it("preserves optional service stop output without interpreting tasks", () => {
     const serviceStopOutput = "Host stopped; interrupted 7 running task(s)\n";
@@ -53,6 +56,7 @@ describe("update runtime contracts", () => {
     "https://github.com.evil.test/yinwusaya/codex-host/releases/tag/v1.2.3",
     "https://github.com@evil.test/yinwusaya/codex-host/releases/tag/v1.2.3",
     "https://github.com/yinwusaya/other/releases/tag/v1.2.3",
+    "https://github.com/BytePioneer-AI/codex-host-fork/releases/tag/v1.2.3",
     "https://github.com/yinwusaya/codex-host/releases/download/v1.2.3",
     "https://github.com/yinwusaya/codex-host/releases/tag/v1.2.3?redirect=evil",
     "https://github.com/yinwusaya/codex-host/releases/tag/v1.2.3#evil",
@@ -77,6 +81,17 @@ describe("update runtime contracts", () => {
         downloadedBytes: 101,
         totalBytes: 100,
       }).success,
+    ).toBe(false);
+  });
+
+  it("accepts npm package progress and rejects a count above the total", () => {
+    const downloading = { ...status, installation: "npm", phase: "downloading" };
+    expect(
+      updateStatusSchema.parse({ ...downloading, npmDownload: { completed: 1, total: 2 } }),
+    ).toMatchObject({ npmDownload: { completed: 1, total: 2 } });
+    expect(
+      updateStatusSchema.safeParse({ ...downloading, npmDownload: { completed: 3, total: 2 } })
+        .success,
     ).toBe(false);
   });
 

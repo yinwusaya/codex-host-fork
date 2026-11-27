@@ -3140,6 +3140,7 @@ describe("Renderer Updates page", () => {
           serviceStopOutput,
         ),
       );
+      expect(elementWithClass(content, "settings-update-panel").dataset.inline).toBeUndefined();
       cleanup?.();
       scope.dispose();
     },
@@ -3277,13 +3278,24 @@ describe("Renderer Updates page", () => {
   });
 
   it.each([
-    ["npm" as const, "如需手动更新，请在终端运行以下命令。"],
-    ["windows-installer" as const, "如需手动更新，请下载并运行适用于当前系统的安装包。"],
+    ["npm" as const, "BytePioneer-AI/codex-host", "如需手动更新，请在终端运行以下命令。"],
+    ["npm" as const, "yinwusaya/codex-host-fork", "手动更新"],
+    [
+      "windows-installer" as const,
+      "BytePioneer-AI/codex-host",
+      "如需手动更新，请下载并运行适用于当前系统的安装包。",
+    ],
+    [
+      "windows-installer" as const,
+      "yinwusaya/codex-host-fork",
+      "如需手动更新，请下载并运行适用于当前系统的安装包。",
+    ],
   ])(
-    "offers one-click and manual Windows updates for %s installations",
-    async (installation, expected) => {
+    "offers one-click and manual Windows updates for %s installations from %s",
+    async (installation, repository, expected) => {
+      const releaseNotesUrl = `https://github.com/${repository}/releases/tag/v1.2.3`;
       const client = {
-        checkUpdate: vi.fn(async () => ({ ...updateCheck(), installation })),
+        checkUpdate: vi.fn(async () => ({ ...updateCheck(), installation, releaseNotesUrl })),
         startUpdate: vi.fn(),
         readUpdateStatus: vi.fn(async () => ({ status: null })),
       };
@@ -3314,13 +3326,21 @@ describe("Renderer Updates page", () => {
       );
       expect(update).toBeDefined();
       if (installation === "npm") {
-        expect(visibleText(content)).toContain("npm install -g @codexhost/cli@latest");
+        if (repository === "yinwusaya/codex-host-fork") {
+          expect(elementWithClass(content, "settings-update-manual").hidden).toBe(true);
+          expect(descendants(content).find(({ href }) => href === releaseNotesUrl)).toMatchObject({
+            tagName: "a",
+            hidden: false,
+          });
+        } else {
+          expect(visibleText(content)).toContain("npm install -g @codexhost/cli@latest");
+        }
       } else {
         const link = descendants(content).find(
           ({ tagName, href }) =>
             tagName === "a" &&
             href ===
-              "https://github.com/BytePioneer-AI/codex-host/releases/download/v1.2.3/codexhost-1.2.3-windows-x64.exe",
+              `https://github.com/${repository}/releases/download/v1.2.3/codexhost-1.2.3-windows-x64.exe`,
         );
         expect(link).toMatchObject({ target: "_blank", rel: "noopener noreferrer" });
       }
@@ -3352,6 +3372,7 @@ describe("Renderer Updates page", () => {
 
     const panel = elementWithClass(content, "settings-update-panel");
     await vi.waitFor(() => expect(visibleText(panel)).toContain("npm 源还没有同步"));
+    expect(panel.dataset.inline).toBeUndefined();
     expect(descendants(panel).some(({ tagName }) => tagName === "button")).toBe(false);
 
     cleanup?.();
