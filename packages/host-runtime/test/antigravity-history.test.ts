@@ -8,6 +8,7 @@ import {
   encodeHarnessPluginRoute,
   harnessPluginRouteSchema,
   hostTurnIdSchema,
+  jsonObjectSchema,
   nativeSessionRefSchema,
 } from "@codexhost/shared-contracts";
 import {
@@ -22,7 +23,7 @@ import {
   userStep,
 } from "../../../tests/fixtures/antigravity/native-history-fixture.js";
 import { createExternalThreadRecordInput } from "../src/external-thread-repository.js";
-import { createFixture, stopFixture } from "./app-server-host-fixture.js";
+import { createFixture, stopFixture, turnEvent } from "./app-server-host-fixture.js";
 
 function protoField(field: number, value: string | Buffer): Buffer {
   const body = typeof value === "string" ? Buffer.from(value) : value;
@@ -140,23 +141,18 @@ it.each([
       );
 
       for (let index = next; index < next + 3; index++) {
-        const offset = fixture.collector.messages.length;
-        expect(
-          await fixture.host.handleClientRequest("turn/start", {
-            threadId,
-            input: [{ type: "text", text: `live ${index}` }],
-          }),
-        ).toHaveProperty("result");
-        await vi.waitFor(() =>
-          expect(fixture.collector.messages.slice(offset)).toEqual(
-            expect.arrayContaining([expect.objectContaining({ method: "turn/completed" })]),
-          ),
-        );
-        expect(
-          fixture.collector.messages
-            .slice(offset)
-            .find(({ method }) => method === "turn/completed"),
-        ).toMatchObject({ params: { turn: { status: "completed" } } });
+        const reply = await fixture.host.handleClientRequest("turn/start", {
+          threadId,
+          input: [{ type: "text", text: `live ${index}` }],
+        });
+        if ("error" in reply) throw new Error(reply.error.message);
+        const turn = jsonObjectSchema.parse(jsonObjectSchema.parse(reply.result).turn);
+        const turnId = hostTurnIdSchema.parse(turn.id);
+        await expect(
+          fixture.collector.waitFor((message) => turnEvent(message, "turn/completed", turnId)),
+        ).resolves.toMatchObject({
+          params: { threadId, turn: { id: turnId, status: "completed" } },
+        });
       }
 
       expect(await fixture.host.handleClientRequest("thread/resume", { threadId })).toHaveProperty(

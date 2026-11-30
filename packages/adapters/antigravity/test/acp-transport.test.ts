@@ -165,13 +165,14 @@ vi.mock("node:child_process", async (importOriginal) => {
 });
 
 const transports: AntigravityAcpTransport[] = [];
+const COMMAND_TIMEOUT_MS = 1500;
 function transport(
   scenario = "normal",
   extra: Partial<ConstructorParameters<typeof AntigravityAcpTransport>[0]> = {},
 ) {
   const value = new AntigravityAcpTransport({
     cwd: process.cwd(),
-    commandTimeoutMs: 1500,
+    commandTimeoutMs: COMMAND_TIMEOUT_MS,
     closeTimeoutMs: 100,
     environment: { AGY_TEST_SCENARIO: scenario },
     ...extra,
@@ -434,7 +435,7 @@ describe("native ACP stdio transport", () => {
     expect(value.isClosed).toBe(true);
   });
   it("does not apply the command timeout while waiting for a user answer", async () => {
-    const value = transport("callbacks", { commandTimeoutMs: 300 });
+    const value = transport("callbacks");
     await open(value);
     const onElicitation = vi.fn(() => new Promise<never>(() => {}));
     let settled = false;
@@ -448,7 +449,7 @@ describe("native ACP stdio transport", () => {
       },
     );
     await vi.waitFor(() => expect(onElicitation).toHaveBeenCalledOnce());
-    await delay(450);
+    await delay(COMMAND_TIMEOUT_MS + 150);
     expect(settled).toBe(false);
     expect(value.isClosed).toBe(false);
     await value.cancel();
@@ -469,9 +470,12 @@ describe("native ACP stdio transport", () => {
     },
   );
   it("retire-on-timeout applies to config requests too", async () => {
-    const value = transport("normal", { commandTimeoutMs: 200 });
+    const value = transport();
     await open(value);
-    await expect(value.setConfigOption("model", "stall")).rejects.toThrow("timed out");
+    await expect(value.setConfigOption("model", "stall")).rejects.toThrow(
+      "session/set_config_option timed out",
+    );
+    expect(value.isClosed).toBe(true);
     await value.close();
   });
   it("passes raw native permission and array-oneOf elicitation fields to callbacks", async () => {
