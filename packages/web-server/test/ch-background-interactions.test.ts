@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import type { ClientInteraction } from "@codexhost/shared-contracts";
 import { ChSessions } from "../src/ch-sessions.ts";
 import type { PeerChHostClient } from "../src/peer-ch-host-client.ts";
@@ -435,12 +435,14 @@ it("retries failed initial background interaction sync, handles epoch switches, 
   host.changed("race-thread", "item/commandExecution/requestApproval");
   await waitFor(() => snapshotAttempt === 5);
 
+  await host.request("thread/delete", { threadId: "race-thread" });
   host.changed("race-thread", "thread/deleted");
   const waterfallsBeforeDeleteResolve = client.frames.filter(
     (frame) => frame.type === "waterfall",
   ).length;
   deleteGate.resolve();
-  await delay(30);
+  await rpc.dispatch("session/list", { args: {} });
+  await nextTurn();
   assert.equal(
     client.frames.filter((frame) => frame.type === "waterfall").length,
     waterfallsBeforeDeleteResolve,
