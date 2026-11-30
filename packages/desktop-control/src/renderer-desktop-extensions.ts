@@ -219,13 +219,14 @@ export class RendererDesktopExtensions {
     }));
   }
 
-  close(): void {
+  close(): Promise<void> {
     this.#closed = true;
     this.#target = undefined;
     clearTimeout(this.#debounce);
     clearInterval(this.#scan);
     clearInterval(this.#poll);
     this.#watch?.close();
+    return this.#queue;
   }
 
   #enqueue(operation: () => Promise<void>): Promise<void> {

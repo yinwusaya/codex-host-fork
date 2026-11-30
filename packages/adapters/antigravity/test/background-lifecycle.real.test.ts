@@ -283,15 +283,23 @@ describe("real ACP background owner lifecycle", () => {
         response: { type: "approval", actionId: "allow" },
       }),
     ).toMatchObject({ ok: false, error: { code: "invalidState" } });
-    await waitFor(() => fixture.session.hasBackgroundWork?.() === false, "ordinary tool completed");
     expect(events(fixture.outputs)).toContainEqual(
       expect.objectContaining({
         type: "item.completed",
         turnId: "t1",
         snapshot: expect.objectContaining({
-          item: expect.objectContaining({ type: "toolExecution", toolName: "edit_file" }),
+          item: expect.objectContaining({
+            type: "toolExecution",
+            toolName: "edit_file",
+            itemId: tool.item.itemId,
+          }),
         }),
       }),
+    );
+    await waitFor(
+      async () =>
+        (await wireReplies(fixture.transport)).permission?.outcome?.outcome === "cancelled",
+      "ordinary tool Approval cancelled",
     );
   });
 

@@ -26,7 +26,7 @@ beforeEach(async () => {
   root = path.join(directory, "host-extensions");
 });
 afterEach(async () => {
-  for (const controller of controllers.splice(0)) controller.close();
+  await Promise.all(controllers.splice(0).map((controller) => controller.close()));
   await rm(directory, { recursive: true, force: true });
 });
 
@@ -297,6 +297,34 @@ it("observes package replacements and uninstalls without polling or reloading De
   expect(target.reloads).toBe(0);
 });
 
+it("waits for in-flight reconciliation before closing the extension controller", async () => {
+  await install("sample", "define({activate(){}})");
+  await enable("sample");
+  const renderer = fakeRenderer();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const evaluate = renderer.evaluate.bind(renderer);
+  vi.spyOn(renderer, "evaluate").mockImplementationOnce(async (expression) => {
+    entered.resolve();
+    await release.promise;
+    return evaluate(expression);
+  });
+  const extensions = controller();
+  extensions.attach("target", renderer);
+  await entered.promise;
+  let closed = false;
+  const closing = Promise.resolve(extensions.close()).then(() => {
+    closed = true;
+  });
+  try {
+    await Promise.resolve();
+    expect(closed).toBe(false);
+  } finally {
+    release.resolve();
+    await closing;
+  }
+});
+
 it("only injects enabled Desktop capabilities without a slot conflict", async () => {
   await install("badge", "define({activate(){}})", ["sidebar.thread-badge"]);
   await install("conflict", "define({activate(){}})", ["sidebar.thread-badge"]);
@@ -429,8 +457,7 @@ it("leaves offline reloads extension-free and reconnects from the latest selecti
   online.attach("target", old);
   await online.refresh();
   expect(Object.keys(old.state)).toEqual(["tree", "badge"]);
-  online.close();
-  old.close();
+  await Promise.all([online.close(), old.close()]);
   await updateHostExtensionConfiguration(directory, { action: "disable", id: "tree" });
   old.reset();
   expect(old.state).toEqual({});
@@ -448,7 +475,7 @@ it("reads before injecting on restart and clears the registered and live snapsho
   const old = fakeRenderer();
   first.attach("target", old);
   await first.refresh();
-  first.close();
+  await first.close();
   const second = controller();
   const active = fakeRenderer(old.state);
   second.attach("target", active);
@@ -460,7 +487,7 @@ it("reads before injecting on restart and clears the registered and live snapsho
   await second.refresh();
   expect(active.pages.size).toBe(0);
   expect(active.state).toEqual({});
-  second.close();
+  await second.close();
   const third = controller();
   const recovered = fakeRenderer();
   third.attach("target", recovered);

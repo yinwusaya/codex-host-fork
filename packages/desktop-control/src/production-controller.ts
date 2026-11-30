@@ -408,7 +408,7 @@ export async function runDesktopController(
       });
     }
   } finally {
-    desktopExtensions?.close();
+    void desktopExtensions?.close();
     await attachmentServer?.close();
     // Closing the session below releases an evaluation still waiting on the Renderer.
     await settleWithin(operation, SHUTDOWN_OPERATION_WAIT_MS);
