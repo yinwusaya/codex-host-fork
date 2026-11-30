@@ -7,11 +7,12 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_os = "windows")]
 use codexhost_platform::configure_background_command;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::npm::{GlobalInstallation, global_installation};
+use crate::npm::{GlobalInstallation, NpmConfiguration, global_installation, npm_command};
 #[cfg(target_os = "linux")]
 use crate::request::validate_linux_archive_paths;
 use crate::request::validate_version;
@@ -89,8 +90,34 @@ fn verify_distribution(
     Ok(())
 }
 
+pub(crate) fn installed_version(root: &Path, distribution: &str) -> Result<String, Box<dyn Error>> {
+    let metadata = distribution_metadata(&root.join("app").join(DISTRIBUTION_FILE))?;
+    if metadata.distribution != distribution {
+        return Err(format!("installed distribution is not {distribution}").into());
+    }
+    Ok(metadata.version)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn verify_installation(
+    root: &Path,
+    version: &str,
+    distribution: &str,
+) -> Result<(), Box<dyn Error>> {
+    verify_distribution(
+        &root.join("app").join(DISTRIBUTION_FILE),
+        version,
+        distribution,
+    )
+}
+
 fn run_checked(command: &mut Command, label: &str) -> Result<(), Box<dyn Error>> {
-    let status = command.status()?;
+    let status = command.status().map_err(|error| {
+        format!(
+            "Could not run {label} executable {}: {error}",
+            Path::new(command.get_program()).display()
+        )
+    })?;
     if !status.success() {
         return Err(format!("{label} failed with {status}").into());
     }
@@ -121,8 +148,7 @@ fn npm_prefix(package_root: &Path) -> Result<PathBuf, Box<dyn Error>> {
 }
 
 fn npm_install_command(npm: &NpmInstallation, specs: &[String]) -> Result<Command, Box<dyn Error>> {
-    let mut command = Command::new(&npm.node_path);
-    command.arg(&npm.npm_cli_path);
+    let mut command = npm_command(&npm.node_path, &npm.npm_cli_path);
     if let Some(artifacts) = &npm.artifacts {
         command
             .args(["install", "--global", "--no-audit", "--no-fund", "--prefix"])
@@ -166,7 +192,7 @@ pub(crate) fn preflight(
         npm_install_command(npm, &[])?;
         return Ok(None);
     }
-    let layout = global_installation(
+    let mut layout = global_installation(
         &npm.node_path,
         &npm.npm_cli_path,
         &npm.npm_launcher_path,
@@ -178,6 +204,13 @@ pub(crate) fn preflight(
             npm.npm_package_root.display()
         )
     })?;
+    if let Some(expected) = &npm.npm_config_sha256 {
+        layout.configuration = Some(NpmConfiguration::verify(
+            &npm.node_path,
+            &npm.npm_cli_path,
+            expected,
+        )?);
+    }
     Ok(Some(layout))
 }
 
@@ -204,17 +237,21 @@ fn install_npm(
     // Node runtime is not a target.
     #[cfg(target_os = "windows")]
     crate::prepare_install::prepare(&npm.npm_package_root)?;
-    configure_background_command(&mut command);
-    if let Some(log) = operation_log(status_path, "npm-install.log") {
-        command.stdout(log.try_clone()?).stderr(log);
+    if let Some(configuration) = layout.and_then(|layout| layout.configuration.as_ref()) {
+        configuration.apply(&mut command);
     }
-    run_checked(&mut command, "npm update")?;
+    // A diagnostic log beside the operation status; updates proceed without it.
+    let log = crate::diagnostics::capture(&mut command, status_path, "npm-install.log", false).ok();
+    run_checked(&mut command, "npm update").map_err(|error| match log {
+        Some(log) => format!("{error}{}", crate::diagnostics::log_details(&log, true)),
+        None => error.to_string(),
+    })?;
     let Some(layout) = layout else {
         return Ok(());
     };
     // Restart runs the payload at npm_package_root, so it must be the requested version.
     // A nested payload can move to a global sibling when npm installs it explicitly.
-    npm.npm_package_root = layout.resolved_platform_root().to_path_buf();
+    npm.npm_package_root = layout.resolved_platform_root();
     let package_root = &npm.npm_package_root;
     verify_distribution(
         &package_root.join("app").join(DISTRIBUTION_FILE),
@@ -257,22 +294,12 @@ fn refresh_npm_package_root(request: &mut UpdateRequest) -> Result<(), Box<dyn E
     npm.npm_package_root = root;
     Ok(())
 }
-
-/// A diagnostic log beside the operation status; updates proceed without it.
-fn operation_log(status_path: &Path, name: &str) -> Option<File> {
-    File::create(status_path.parent()?.join(name)).ok()
-}
-
 #[cfg(target_os = "windows")]
 fn install_windows(
     request: &UpdateRequest,
     windows: &WindowsInstallation,
 ) -> Result<(), Box<dyn Error>> {
     verify_artifact(&windows.installer_path, &windows.artifact_sha256)?;
-    // Close the console, Node, Shim and Launcher still running from this
-    // installation. Installers released before `prepare-install` do not, and
-    // Inno aborts a silent install when Restart Manager cannot close them.
-    crate::prepare_install::prepare(&windows.install_root)?;
     let mut command = Command::new(&windows.installer_path);
     command.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"]);
     // Keep the running installation's directory, and leave Inno's log beside the
@@ -352,7 +379,19 @@ fn install_macos(request: &UpdateRequest, macos: &MacOsInstallation) -> Result<(
                 .args(["--verify", "--deep", "--strict"])
                 .arg(&staged),
             "macOS application integrity check",
-        )
+        )?;
+        let signing_data_dir = request.data_directory.clone().or_else(|| {
+            env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".codexhost"))
+        });
+        if let Some(data_dir) = signing_data_dir
+            && let Err(error) =
+                codexhost_platform::resign_staged_macos_app_if_enabled(&data_dir, &staged)
+        {
+            eprintln!(
+                "codexhost updater: warning: could not re-sign updated macOS app with local certificate: {error}"
+            );
+        }
+        Ok(())
     })();
     let detach_result = run_checked(
         Command::new("/usr/bin/hdiutil").arg("detach").arg(&mount),
@@ -682,6 +721,7 @@ printf '{{"schemaVersion":1,"version":"%s","distribution":"npm","target":"fixtur
                 wait_executable: "/unused".into(),
                 runtime_descriptor_path: "/unused".into(),
                 restart_target: RestartTarget::Desktop,
+                restart_desktop_shell: false,
                 data_directory: None,
                 service_managed: false,
                 status_path: directory.join("status.json"),
@@ -691,6 +731,7 @@ printf '{{"schemaVersion":1,"version":"%s","distribution":"npm","target":"fixtur
                     npm_launcher_path: modules.join("cli/bin/codexhost.js"),
                     npm_package_root: package_root.clone(),
                     artifacts: None,
+                    npm_config_sha256: None,
                 }),
             };
 
@@ -788,6 +829,7 @@ printf '{{"schemaVersion":1,"version":"%s","distribution":"npm","target":"fixtur
                 wait_executable: path.clone(),
                 runtime_descriptor_path: path.clone(),
                 restart_target: RestartTarget::Desktop,
+                restart_desktop_shell: false,
                 data_directory: None,
                 service_managed: false,
                 status_path: path.clone(),
@@ -797,6 +839,7 @@ printf '{{"schemaVersion":1,"version":"%s","distribution":"npm","target":"fixtur
                     npm_launcher_path: path.clone(),
                     npm_package_root: path,
                     artifacts: None,
+                    npm_config_sha256: None,
                 }),
             }
         }
@@ -997,6 +1040,7 @@ mod npm_tests {
             wait_executable: artifact.clone(),
             runtime_descriptor_path: artifact.clone(),
             restart_target: Default::default(),
+            restart_desktop_shell: false,
             data_directory: None,
             service_managed: false,
             status_path: artifact.clone(),
@@ -1032,7 +1076,8 @@ mod npm_tests {
         }
         assert!(
             super::preflight(&tampered)
-                .unwrap_err()
+                .err()
+                .unwrap()
                 .to_string()
                 .contains("SHA-256 mismatch")
         );

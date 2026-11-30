@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as c from "@codexhost/shared-contracts";
+import type { ChHostClient } from "./ch-host-client.ts";
 import { PeerChHostClient } from "./peer-ch-host-client.ts";
 import { PeerHostClient } from "./peer-host-client.ts";
 import {
@@ -29,6 +30,8 @@ export interface PeerHostManagerOptions {
   resolveSelfShare?: ResolvePeerSelfShare;
   /** Optional DNS resolver override for peer probe host validation (used in tests). */
   dnsLookup?: PeerDnsLookup;
+  /** Optional hook attaching to each enabled Peer's realtime channel; returns a cleanup callback. */
+  onPeerRealtime?: (hostId: string, realtime: NonNullable<ChHostClient["realtime"]>) => () => void;
 }
 
 const MAX_LINKED_PEER_IDS = 128;
@@ -46,15 +49,18 @@ export interface PeerHostRegisterOptions {
 export class PeerHostManager {
   private clients = new Map<string, PeerHostClient>();
   private sources = new Map<string, PeerThreadSource>();
+  private peerRealtimeCleanups = new Map<string, () => void>();
   private readonly allowLoopback: boolean;
   private readonly localNodeId: string | undefined;
   private readonly streamIdleTimeoutMs: number | undefined;
   private readonly projector: ((threadId: string) => PeerThreadProjector) | undefined;
   private readonly resolveSelfShare: ResolvePeerSelfShare | undefined;
   private readonly dnsLookup: PeerDnsLookup | undefined;
+  private readonly onPeerRealtime: PeerHostManagerOptions["onPeerRealtime"];
   onChange?: (hostId?: string) => void;
   onPeerRemoved?: (hostId: string) => void;
   onThreadChanged?: (hostId: string, threadId: string) => unknown;
+  onThreadInteraction?: (hostId: string, threadId: string) => unknown;
   onThreadConfigurationChanged?: (hostId: string, threadId: string) => void;
   onUsageChanged?: (hostId: string, threadId: string) => void;
   onCatalogInspectionChanged?: (hostId: string) => void;
@@ -74,6 +80,7 @@ export class PeerHostManager {
     this.projector = options.projector;
     this.resolveSelfShare = options.resolveSelfShare;
     this.dnsLookup = options.dnsLookup;
+    this.onPeerRealtime = options.onPeerRealtime;
     for (const record of store.load()) this.install(record);
   }
 
@@ -101,6 +108,8 @@ export class PeerHostManager {
         ? previous.manifest
         : undefined;
     const next = client ?? this.createClient(record, inheritedManifest);
+    this.peerRealtimeCleanups.get(record.peerId)?.();
+    this.peerRealtimeCleanups.delete(record.peerId);
     this.sources.get(record.peerId)?.close();
     this.sources.delete(record.peerId);
     previous?.close();
@@ -117,6 +126,7 @@ export class PeerHostManager {
         host,
         onCatalogChanged: () => this.onChange?.(next.hostId),
         onThreadChanged: (threadId) => this.onThreadChanged?.(next.hostId, threadId),
+        onThreadInteraction: (threadId) => this.onThreadInteraction?.(next.hostId, threadId),
         onThreadConfigurationChanged: (threadId) =>
           this.onThreadConfigurationChanged?.(next.hostId, threadId),
         onUsageChanged: (threadId) => this.onUsageChanged?.(next.hostId, threadId),
@@ -140,6 +150,12 @@ export class PeerHostManager {
         },
       });
       this.sources.set(record.peerId, source);
+      if (this.onPeerRealtime) {
+        this.peerRealtimeCleanups.set(
+          record.peerId,
+          this.onPeerRealtime(next.hostId, host.realtime),
+        );
+      }
     }
     void next.start();
     return next;
@@ -395,7 +411,7 @@ export class PeerHostManager {
       .filter((p) => p.record.enabled)
       .map((p) => ({
         hostId: c.remotePeerHostId(p.record.peerId),
-        online: p.state === "connected",
+        online: p.state === "connected" && p.isStreamOnline,
         displayName: p.record.name,
         ...(p.record.color !== undefined ? { color: p.record.color } : {}),
         state: p.state,
@@ -408,18 +424,21 @@ export class PeerHostManager {
   delegationHosts(): c.PeerDelegationHostSummary[] {
     return [...this.clients.values()]
       .filter((p) => p.record.enabled)
-      .map((p) => ({
-        hostId: c.remotePeerHostId(p.record.peerId),
-        ...(p.manifest?.nodeId !== undefined ? { nodeId: p.manifest.nodeId } : {}),
-        displayName: p.record.name,
-        online: p.state === "connected",
-        state: p.state,
-        delegation: p.state === "connected" && p.manifest?.capabilities?.delegation === 1,
-        projects: (p.manifest?.projects ?? []).map(({ id, name, path }) => ({ id, name, path })),
-        ...(p.manifest?.platform !== undefined ? { platform: p.manifest.platform } : {}),
-        ...(p.manifest?.hostname !== undefined ? { hostname: p.manifest.hostname } : {}),
-        ...(p.manifest?.homeDir !== undefined ? { homeDir: p.manifest.homeDir } : {}),
-      }));
+      .map((p) => {
+        const online = p.state === "connected" && p.isStreamOnline;
+        return {
+          hostId: c.remotePeerHostId(p.record.peerId),
+          ...(p.manifest?.nodeId !== undefined ? { nodeId: p.manifest.nodeId } : {}),
+          displayName: p.record.name,
+          online,
+          state: p.state,
+          delegation: online && p.manifest?.capabilities?.delegation === 1,
+          projects: (p.manifest?.projects ?? []).map(({ id, name, path }) => ({ id, name, path })),
+          ...(p.manifest?.platform !== undefined ? { platform: p.manifest.platform } : {}),
+          ...(p.manifest?.hostname !== undefined ? { hostname: p.manifest.hostname } : {}),
+          ...(p.manifest?.homeDir !== undefined ? { homeDir: p.manifest.homeDir } : {}),
+        };
+      });
   }
 
   /** Browser-safe reachable delegation hosts from the perspective of `sessionHostId` (Hub A hostId space). */
@@ -549,7 +568,10 @@ export class PeerHostManager {
         }
         const input = requestOf(args);
         if (action === "list")
-          return { peers: [...this.clients.values()].map((p) => this.summarize(p)) };
+          return {
+            localPlatform: process.platform,
+            peers: [...this.clients.values()].map((p) => this.summarize(p)),
+          };
         if (action === "syncMesh")
           return this.syncMesh(c.remotePeerSyncMeshParamsSchema.parse(input));
         if (action === "add" || action === "test") {
@@ -621,6 +643,8 @@ export class PeerHostManager {
         switch (action) {
           case "remove":
             this.store.save(this.records().filter((r) => r.peerId !== peerId));
+            this.peerRealtimeCleanups.get(peerId)?.();
+            this.peerRealtimeCleanups.delete(peerId);
             this.sources.get(peerId)?.close();
             this.sources.delete(peerId);
             client.close();
@@ -729,6 +753,8 @@ export class PeerHostManager {
   }
 
   close() {
+    for (const stop of this.peerRealtimeCleanups.values()) stop();
+    this.peerRealtimeCleanups.clear();
     for (const s of this.sources.values()) s.close();
     this.sources.clear();
     for (const p of this.clients.values()) p.close();

@@ -10,8 +10,11 @@ export {
   defaultUpdateStateDirectory,
   parseDistributionMetadata,
   resolveInstalledUpdateContext,
+  resolveNpmRuntimePaths,
   type DistributionMetadata,
   type InstalledUpdateContext,
+  type NpmRuntimePaths,
+  type ResolveNpmRuntimePathsOptions,
 } from "./distribution.js";
 export {
   CODEXHOST_LATEST_RELEASE_URL,
@@ -19,6 +22,7 @@ export {
   expectedInstallerAssetName,
   fetchGitHubReleaseAnnouncement,
   fetchLatestGitHubRelease,
+  fetchLatestGitHubReleaseConditional,
   parseLatestGitHubRelease,
   selectInstallerReleaseArtifact,
   selectNpmReleaseArtifacts,
@@ -27,15 +31,35 @@ export {
   UPSTREAM_RELEASE_REPOSITORY,
   type CodexhostLatestRelease,
   type CodexhostReleaseAsset,
+  type ConditionalGitHubReleaseResult,
   type GitHubReleaseFetchOptions,
   type ReleaseTarget,
   type SelectedReleaseArtifact,
 } from "./github-release.js";
+export {
+  cleanupStagedUpdates,
+  parseStagedUpdateRecord,
+  readStagedUpdate,
+  stageArtifact,
+  stageNpm,
+  verifyStagedArtifact,
+  verifyStagedNpm,
+  type CleanupStagedUpdatesOptions,
+  type StageArtifactOptions,
+  type StagedUpdateRecord,
+  type StageNpmOptions,
+  type VerifiedStagedArtifact,
+  type VerifyStagedNpmOptions,
+} from "./staging.js";
 export { parseReleaseAnnouncementMarkdown } from "./release-announcement.js";
 export {
   createNpmReleaseAvailability,
+  fetchLatestNpmRelease,
   prefetchNpmRelease,
+  resolveNpmConfiguration,
+  resolveNpmPackageCacheFiles,
   type NpmCommandRunner,
+  type NpmConfiguration,
   type NpmReleaseAvailability,
   type NpmReleaseTarget,
 } from "./npm-registry.js";

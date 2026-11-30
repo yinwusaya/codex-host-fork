@@ -16,6 +16,7 @@ import {
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  CLIENT_THREAD_SECTION_MUTATIONS,
   THREAD_ARCHIVE_CONFIRM_METHOD,
   THREAD_HANDOFF_METHOD,
   clientThreadPinsSchema,
@@ -59,6 +60,8 @@ export interface ChProjectSnapshot {
   projectless: string[];
   /** Projects in each native custom section, keyed by official section ID; shared Host only. */
   sectionProjects?: Record<string, string[]> | undefined;
+  /** Projects pinned in Codex Desktop (`pinned-project-ids`), in Desktop order; shared Host only. */
+  pinnedProjects?: string[] | undefined;
 }
 
 const exec = promisify(execFile);
@@ -68,6 +71,9 @@ const METHODS = new Set([
   "codexhost/thread/pins/list",
   "codexhost/thread/sections/list",
   "codexhost/thread/sections/move",
+  CLIENT_THREAD_SECTION_MUTATIONS.create.method,
+  CLIENT_THREAD_SECTION_MUTATIONS.update.method,
+  CLIENT_THREAD_SECTION_MUTATIONS.delete.method,
   "codexhost/thread/pins/set",
   "codexhost/harness/display-settings/get",
   "codexhost/harness/display-settings/set",
@@ -85,6 +91,7 @@ const METHODS = new Set([
   "codexhost/thread/title/generate",
   "thread/archive",
   "thread/unarchive",
+  "thread/delete",
   "turn/start",
   "turn/interrupt",
   "turn/steer",

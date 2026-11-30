@@ -17,6 +17,8 @@ pub(crate) struct UpdateRequest {
     #[serde(default)]
     pub(crate) restart_target: RestartTarget,
     #[serde(default)]
+    pub(crate) restart_desktop_shell: bool,
+    #[serde(default)]
     pub(crate) data_directory: Option<PathBuf>,
     #[serde(default)]
     pub(crate) service_managed: bool,
@@ -49,6 +51,8 @@ pub(crate) struct NpmInstallation {
     pub(crate) npm_launcher_path: PathBuf,
     /// The platform package whose executables Windows must close before npm replaces them.
     pub(crate) npm_package_root: PathBuf,
+    #[serde(default)]
+    pub(crate) npm_config_sha256: Option<String>,
     #[serde(default)]
     pub(crate) artifacts: Option<NpmArtifacts>,
 }
@@ -243,7 +247,7 @@ fn resolve_path(path: &Path, depth: u8) -> PathBuf {
     resolved
 }
 
-fn path_is_within(candidate: &Path, root: &Path) -> bool {
+pub(crate) fn path_is_within(candidate: &Path, root: &Path) -> bool {
     if normalize_lexical(candidate).starts_with(normalize_lexical(root)) {
         return true;
     }
@@ -292,7 +296,10 @@ impl UpdateRequest {
         require_absolute_path(&self.status_path, "update status path")?;
         if let Some(data) = &self.data_directory {
             require_absolute_path(data, "service data directory")?;
-        } else if self.restart_target == RestartTarget::Web || self.service_managed {
+        } else if self.restart_target == RestartTarget::Web
+            || self.restart_desktop_shell
+            || self.service_managed
+        {
             return Err("service updates require an explicit data directory".into());
         }
         match &self.installation {
@@ -309,6 +316,13 @@ impl UpdateRequest {
                     {
                         return Err("npm artifact SHA-256 must be lowercase hexadecimal".into());
                     }
+                }
+                if npm
+                    .npm_config_sha256
+                    .as_deref()
+                    .is_some_and(|value| !valid_sha256(value))
+                {
+                    return Err("npm configuration digest must be lowercase SHA-256".into());
                 }
             }
             Installation::WindowsInstaller(windows) => {
@@ -400,6 +414,7 @@ mod tests {
         });
         let legacy: UpdateRequest = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(legacy.restart_target, RestartTarget::Desktop);
+        assert!(!legacy.restart_desktop_shell);
         assert!(!legacy.service_managed);
         legacy.validate().unwrap();
         value["restart_target"] = "web".into();
@@ -421,9 +436,25 @@ mod tests {
             .unwrap()
             .validate()
             .unwrap();
+        value["restart_desktop_shell"] = true.into();
+        let shell_web: UpdateRequest = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(shell_web.restart_target, RestartTarget::Web);
+        assert!(shell_web.restart_desktop_shell);
+        shell_web.validate().unwrap();
         value["restart_target"] = "desktop".into();
-        value["service_managed"] = true.into();
+        let shell_desktop: UpdateRequest = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(shell_desktop.restart_target, RestartTarget::Desktop);
+        assert!(shell_desktop.restart_desktop_shell);
+        shell_desktop.validate().unwrap();
         value.as_object_mut().unwrap().remove("data_directory");
+        assert!(
+            serde_json::from_value::<UpdateRequest>(value.clone())
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        value["restart_desktop_shell"] = false.into();
+        value["service_managed"] = true.into();
         assert!(
             serde_json::from_value::<UpdateRequest>(value)
                 .unwrap()
@@ -454,6 +485,7 @@ mod tests {
                 .unwrap()
                 .join("desktop-runtime-v1.json"),
             restart_target: RestartTarget::Desktop,
+            restart_desktop_shell: false,
             data_directory,
             service_managed: false,
             status_path: status_path.to_path_buf(),

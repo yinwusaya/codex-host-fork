@@ -139,6 +139,8 @@ export interface DelegationStartInput {
   callerThreadId?: string;
   /** Target Host identity (e.g. `remote-peer:<peerId>`); omit or `"local"` for this Host. */
   hostId?: string;
+  /** SSH execution Host assigned by the Registry for a local Delegation. */
+  sourceHostId?: string;
   harnessId: RoutedHarnessId;
   task: string;
   /** Short display name; the full task remains the initial message. */
@@ -218,9 +220,14 @@ export interface DelegationStartResult {
 export interface ThreadSendInput {
   callerThreadId?: string;
   hostId?: string;
+  /** SSH execution Host assigned by the Registry for an authorized same-Host send. */
+  sourceHostId?: string;
   threadId: string;
   message: string;
-  /** Stop the current Turn and confirm idle before sending; preserve existing watches. */
+  /**
+   * Stop the current Turn and confirm idle before sending; preserve existing watches. The
+   * registry sends with it after the stop, so the message goes ahead of queued follow-ups.
+   */
   interrupt?: boolean;
   /** Use the existing steering operation when running; idle Threads start a Turn. */
   steer?: boolean;
@@ -414,6 +421,7 @@ export interface DelegationControlApi {
 
 export interface DelegationControlRegistration extends DelegationControlApi {
   executionHostId?(threadId: string): string | undefined;
+  nativeExecutionHostId?(threadId: string): string | undefined;
   delegationParent?(threadId: string): Promise<string | undefined>;
   /** Active native Codex Thread IDs eligible to authenticate with the shared Runtime token. */
   activeNativeThreadIds?(): string[] | Promise<string[]>;

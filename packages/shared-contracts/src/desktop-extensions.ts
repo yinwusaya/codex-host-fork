@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { installedPluginIdSchema, pluginRelativeResourceSchema } from "./harness-plugins.js";
 import type { ThreadTreeSnapshot } from "./thread-tree-watch.js";
+import type { ExtensionBackendServices } from "./extension-services.js";
 
 export const DESKTOP_EXTENSION_API_VERSION = 1;
 export const DESKTOP_EXTENSION_LIMIT = 64;
@@ -382,6 +383,9 @@ export interface DesktopExtensionBackendContext {
   readSettings(): Promise<Record<string, unknown>>;
   writeSettings(values: Record<string, unknown>): Promise<Record<string, unknown>>;
   handle(method: string, handler: (params: unknown) => unknown | Promise<unknown>): void;
+  readonly activity?: ExtensionBackendServices["activity"];
+  readonly harnesses?: ExtensionBackendServices["harnesses"];
+  readonly windows?: ExtensionBackendServices["windows"];
 }
 
 export interface DesktopSidebarRow {
@@ -393,12 +397,24 @@ export interface DesktopSidebarRow {
   isConnected(): boolean;
 }
 
+/** Local Desktop Thread ids mapped to native unread state. Null means the native state is
+ * unavailable; consumers must not treat it as a read acknowledgement. */
+export type DesktopThreadUnreadSnapshot = Readonly<Record<string, boolean | null>>;
+
 export interface DesktopExtensionApiV1 {
   readonly id: string;
   readonly apiVersion: 1;
   readonly signal: AbortSignal;
   sidebar: { observeRows(cb: (rows: readonly DesktopSidebarRow[]) => void): () => void };
-  threads: { watchTree(cb: (tree: ThreadTreeSnapshot) => void): () => void };
+  threads: {
+    watchTree(cb: (tree: ThreadTreeSnapshot) => void): () => void;
+    /** Read-only, client-scoped native unread markers, including Threads without a sidebar row.
+     * Internal native subagent Threads are excluded. Older hosts may omit this method. */
+    watchUnread?(
+      threadIds: readonly string[],
+      cb: (snapshot: DesktopThreadUnreadSnapshot) => void,
+    ): () => void;
+  };
   navigate: { openThread(threadId: string): Promise<void> };
   harnesses: { describe(harnessId: string): { name: string; icon?: string } | undefined };
   dom: {

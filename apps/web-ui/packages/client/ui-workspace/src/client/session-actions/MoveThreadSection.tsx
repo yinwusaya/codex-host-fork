@@ -1,55 +1,80 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import {
-  Button,
+  IconChevronDownOutlineRegular,
+  IconChevronUpOutlineRegular,
   IconFolderCloseRegular,
   MenuItemButton,
-  Modal,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import type { InjectFace, PropsLocale, HostObservable } from "@deepseek-ai/dsh-client-ui-slots";
+import type { SessionListState } from "@deepseek-ai/dsh-api-session-controller/client";
 import type { WorkspaceSnapshot } from "@deepseek-ai/dsh-api-workspace-controller/client";
-import type { WorkspaceThreadSection } from "@deepseek-ai/dsh-api-workspace-controller/types";
 import type { SessionId } from "@deepseek-ai/dsh-session/types";
+import { shallowEqual } from "@deepseek-ai/dsh-client-store";
 import type { SessionMenuItemProps } from "../contract/slots.ts";
-import css from "../rows/WorkspaceBrowser.module.css";
+import type { ArchivedFilter } from "../tree.ts";
+import {
+  findSessionCustomSection,
+  isManageableCustomSection,
+  resolveSectionStepMove,
+  visibleCustomSectionThreadIds,
+  type SectionMoveOutcome,
+  type SectionMovePayload,
+} from "../rows/section-dnd.ts";
+import { MoveSectionForm } from "../rows/MoveSectionForm.tsx";
 
 export interface ThreadSectionMoveRequest {
   sessionId: SessionId;
-  sections: readonly WorkspaceThreadSection[];
 }
 
 export interface ThreadSectionMenuInjected {
   hooks: {
     nativeThreads: HostObservable<ReadonlySet<SessionId>>;
     sectionWorkspace: HostObservable<WorkspaceSnapshot>;
+    sectionSessions: HostObservable<SessionListState>;
+    scopedSessionIds: HostObservable<ReadonlySet<SessionId> | null>;
+    archivedFilter: HostObservable<ArchivedFilter>;
+    movingSectionSessions: HostObservable<ReadonlySet<SessionId>>;
   };
   requestMove: (request: ThreadSectionMoveRequest) => void;
+  moveSession: (payload: SectionMovePayload) => Promise<SectionMoveOutcome>;
 }
 
-export function MoveThreadSectionMenuItem({
-  sessionId,
-  useNativeThreads,
-  useSectionWorkspace,
-  useMenuOpenState,
-  requestMove,
-  t,
-}: SessionMenuItemProps<ThreadSectionMenuInjected>) {
-  const [, setMenuOpen] = useMenuOpenState();
+function useSectionMenuContext(props: SessionMenuItemProps<ThreadSectionMenuInjected>) {
+  const {
+    sessionId,
+    useNativeThreads,
+    useSectionWorkspace,
+    useSectionSessions,
+    useMovingSectionSessions,
+  } = props;
   const nativeThread = useNativeThreads((threads) => threads.has(sessionId));
-  const workspace = useSectionWorkspace((snapshot) => snapshot);
-  const sections = workspace.threadSections;
-  if (
-    !nativeThread ||
-    !sections?.length ||
-    workspace.pinnedSessionIds.includes(sessionId) ||
-    workspace.archivedSessionIds.includes(sessionId)
-  )
-    return null;
+  const codex = useSectionSessions(
+    (snapshot) => snapshot.byId[sessionId]?.projectionValues?.harnessIdentity?.id === "codex",
+  );
+  const preciseMoves = useSectionWorkspace((snapshot) => snapshot.threadSectionsV1 === true);
+  const available = useSectionWorkspace(
+    (snapshot) =>
+      (snapshot.threadSections?.some(isManageableCustomSection) ?? false) &&
+      !snapshot.pinnedSessionIds.includes(sessionId) &&
+      !snapshot.archivedSessionIds.includes(sessionId),
+  );
+  const moving = useMovingSectionSessions((ids) => ids.has(sessionId));
+  return { eligible: nativeThread && (codex || preciseMoves) && available, moving, preciseMoves };
+}
+
+export function MoveThreadSectionMenuItem(props: SessionMenuItemProps<ThreadSectionMenuInjected>) {
+  const { sessionId, useMenuOpenState, requestMove, t } = props;
+  const [, setMenuOpen] = useMenuOpenState();
+  const { eligible, moving } = useSectionMenuContext(props);
+  if (!eligible) return null;
   return (
     <MenuItemButton
       icon={<IconFolderCloseRegular />}
+      disabled={moving}
       onSelect={() => {
+        if (moving) return;
         setMenuOpen(false);
-        requestMove({ sessionId, sections });
+        requestMove({ sessionId });
       }}
     >
       {t("menu.moveToSection")}
@@ -57,91 +82,149 @@ export function MoveThreadSectionMenuItem({
   );
 }
 
+export function RemoveFromThreadSectionMenuItem(
+  props: SessionMenuItemProps<ThreadSectionMenuInjected>,
+) {
+  const { sessionId, useMenuOpenState, moveSession, t } = props;
+  const [, setMenuOpen] = useMenuOpenState();
+  const { eligible, moving } = useSectionMenuContext(props);
+  const sectionId = props.useSectionWorkspace(
+    (snapshot) => findSessionCustomSection(sessionId, snapshot.threadSections)?.id,
+  );
+  if (!eligible || sectionId === undefined) return null;
+  return (
+    <MenuItemButton
+      icon={<IconFolderCloseRegular />}
+      disabled={moving}
+      onSelect={() => {
+        if (moving) return;
+        setMenuOpen(false);
+        void moveSession({ sessionId, sectionId: null });
+      }}
+    >
+      {t("menu.removeFromSection")}
+    </MenuItemButton>
+  );
+}
+
+export function MoveThreadSectionUpMenuItem(
+  props: SessionMenuItemProps<ThreadSectionMenuInjected>,
+) {
+  return <MoveThreadSectionStepMenuItem {...props} direction="up" />;
+}
+
+export function MoveThreadSectionDownMenuItem(
+  props: SessionMenuItemProps<ThreadSectionMenuInjected>,
+) {
+  return <MoveThreadSectionStepMenuItem {...props} direction="down" />;
+}
+
+function MoveThreadSectionStepMenuItem({
+  direction,
+  ...props
+}: SessionMenuItemProps<ThreadSectionMenuInjected> & { direction: "up" | "down" }) {
+  const { sessionId, useMenuOpenState, moveSession, t } = props;
+  const [, setMenuOpen] = useMenuOpenState();
+  const { eligible, moving, preciseMoves } = useSectionMenuContext(props);
+  const currentSection = props.useSectionWorkspace((snapshot) =>
+    findSessionCustomSection(sessionId, snapshot.threadSections),
+  );
+  const pinnedSessionIds = props.useSectionWorkspace((snapshot) => snapshot.pinnedSessionIds);
+  const archivedSessionIds = props.useSectionWorkspace((snapshot) => snapshot.archivedSessionIds);
+  const scopedSessionIds = props.useScopedSessionIds(
+    (ids) => (ids && currentSection ? currentSection.threadIds.filter((id) => ids.has(id)) : null),
+    shallowEqual,
+  );
+  const archivedFilter = props.useArchivedFilter((filter) => filter);
+  const stepMove = props.useSectionSessions(
+    (sessions) => {
+      if (!eligible || !preciseMoves || !currentSection) return null;
+      const visibleIds = visibleCustomSectionThreadIds(currentSection, {
+        byId: sessions.byId,
+        pinnedSessionIds,
+        archivedSessionIds,
+        archivedFilter,
+        visibleSessionIds: new Set(scopedSessionIds ?? sessions.ids),
+      });
+      return resolveSectionStepMove(sessionId, direction, currentSection, visibleIds);
+    },
+    (a, b) => a?.sectionId === b?.sectionId && a?.beforeSessionId === b?.beforeSessionId,
+  );
+  if (!eligible || !preciseMoves || currentSection === undefined) return null;
+  const disabled = moving || stepMove === null;
+  return (
+    <MenuItemButton
+      icon={
+        direction === "up" ? <IconChevronUpOutlineRegular /> : <IconChevronDownOutlineRegular />
+      }
+      disabled={disabled}
+      onSelect={() => {
+        if (disabled || stepMove === null) return;
+        setMenuOpen(false);
+        void moveSession(stepMove);
+      }}
+    >
+      {t(direction === "up" ? "menu.moveSectionUp" : "menu.moveSectionDown")}
+    </MenuItemButton>
+  );
+}
+
 export interface ThreadSectionMoveInjected {
-  hooks: { threadSectionMove: HostObservable<ThreadSectionMoveRequest | null> };
+  hooks: {
+    threadSectionMove: HostObservable<ThreadSectionMoveRequest | null>;
+    sectionWorkspace: HostObservable<WorkspaceSnapshot>;
+    movingSectionSessions: HostObservable<ReadonlySet<SessionId>>;
+  };
   dismiss: () => void;
-  move: (sessionId: SessionId, sectionId: string | null) => Promise<void>;
+  move: (payload: SectionMovePayload) => Promise<SectionMoveOutcome>;
 }
 
 type MoveProps = PropsLocale<"workspace"> & InjectFace<ThreadSectionMoveInjected>;
 
 export function MoveThreadSectionDialog({ useThreadSectionMove, ...props }: MoveProps) {
   const request = useThreadSectionMove((value) => value);
-  return request ? <MoveSectionForm key={request.sessionId} request={request} {...props} /> : null;
+  return request ? <MoveSessionForm key={request.sessionId} request={request} {...props} /> : null;
 }
 
-function MoveSectionForm({
+function MoveSessionForm({
   request,
+  useSectionWorkspace,
+  useMovingSectionSessions,
   dismiss,
   move,
   t,
 }: Omit<MoveProps, "useThreadSectionMove"> & { request: ThreadSectionMoveRequest }) {
-  const current =
-    request.sections.find((section) => section.threadIds.includes(request.sessionId))?.id ?? "";
-  const [target, setTarget] = useState(current);
-  const [moving, setMoving] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const pending = useRef(false);
-  const close = () => {
-    if (!pending.current) dismiss();
-  };
-  const submit = async () => {
-    if (pending.current || target === current) return;
-    pending.current = true;
-    setMoving(true);
-    setFailed(false);
-    try {
-      await move(request.sessionId, target || null);
-      dismiss();
-    } catch {
-      setFailed(true);
-    } finally {
-      pending.current = false;
-      setMoving(false);
-    }
-  };
+  const liveSections = useSectionWorkspace((snapshot) => snapshot.threadSections);
+  const inFlight = useMovingSectionSessions((ids) => ids.has(request.sessionId));
+  const [outcomeUnknown, setOutcomeUnknown] = useState(false);
+  const sections = (liveSections ?? []).filter(isManageableCustomSection);
+  const current = findSessionCustomSection(request.sessionId, sections)?.id ?? "";
   return (
-    <Modal
-      phoneSidebar
-      open
-      title={t("menu.moveToSection")}
-      closeLabel={t("close")}
-      onClose={close}
-      footer={
-        <>
-          <Button variant="outline" disabled={moving} onClick={close}>
-            {t("cancel")}
-          </Button>
-          <Button
-            variant="primary"
-            disabled={moving || target === current}
-            onClick={() => void submit()}
-          >
-            {t("section.move")}
-          </Button>
-        </>
-      }
-    >
-      <select
-        className={css.renameInput}
-        aria-label={t("section.destination")}
-        value={target}
-        disabled={moving}
-        data-modal-autofocus
-        onChange={({ target }) => setTarget(target.value)}
-      >
-        <option value="">{t("section.unsectioned")}</option>
-        {request.sections.map(({ id, name }) => (
-          <option key={id} value={id}>
-            {name}
-          </option>
-        ))}
-      </select>
-      {failed && (
-        <div className={css.renameError} role="alert">
-          {t("section.moveFailed")}
-        </div>
-      )}
-    </Modal>
+    <MoveSectionForm
+      current={current}
+      sections={sections}
+      dismiss={dismiss}
+      busy={inFlight}
+      disabled={outcomeUnknown}
+      blockedMessage={outcomeUnknown ? t("section.outcomeUnknown") : undefined}
+      defaultLabel={t("section.unsectioned")}
+      failedLabel={t("section.moveFailed")}
+      deletedTargetLabel={t("section.targetDeleted")}
+      move={async (sectionId) => {
+        const outcome = await move({ sessionId: request.sessionId, sectionId });
+        switch (outcome.status) {
+          case "committed":
+            return;
+          case "failed":
+            throw outcome.error;
+          case "unknown":
+            setOutcomeUnknown(true);
+            return false;
+          case "skipped-in-flight":
+            return false;
+        }
+      }}
+      t={t}
+    />
   );
 }

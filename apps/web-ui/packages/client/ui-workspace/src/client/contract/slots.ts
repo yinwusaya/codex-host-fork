@@ -65,7 +65,9 @@ import type {
 import type { SessionId } from "@deepseek-ai/dsh-session/types";
 import type { ShortcutCatalogEntry } from "@deepseek-ai/dsh-client-shortcuts/client";
 import type { WorkspaceShortcutState } from "../shortcuts.ts";
+import type { SectionMoveOutcome, SectionMovePayload } from "../rows/section-dnd.ts";
 import type { createWorkspaceViewStore } from "../stores.ts";
+import type { ThreadSectionManageRequest } from "../session-actions/ManageThreadSection.tsx";
 
 /**
  * Owner share of the directory-flow holes: the complete conversation between
@@ -93,6 +95,12 @@ export interface SessionRowOwnerProps {
   displayTitle: string;
   /** Display-tree descendants cannot change the shared pin set from this row. */
   threadTreeChild?: boolean;
+}
+
+/** Owner share of one Session row menu occurrence. */
+export interface SessionMenuOwnerProps extends SessionRowOwnerProps {
+  /** Mark all loaded display-tree descendants read when any descendant is unread. */
+  markChildThreadsRead?: () => void;
 }
 
 /** The row menu's open state as its owner holds it: the `useState` pair. */
@@ -208,7 +216,7 @@ declare module "@deepseek-ai/dsh-client-ui-slots" {
     "sidebar.workspaces.session.menu.item": {
       kind: "list";
       scope: "root";
-      owner: SessionRowOwnerProps;
+      owner: SessionMenuOwnerProps;
       hookContext: MenuOpenState;
       inject: {
         hooks: {
@@ -272,6 +280,10 @@ export type WorkspaceBrowserInjected = {
     hostInfo: HostObservable<RemoteHostFacts>;
     workspaceShortcuts: HostObservable<WorkspaceShortcutState>;
     shortcuts: HostObservable<readonly ShortcutCatalogEntry[]>;
+    /** Local, non-draft, non-subagent, harness-backed session IDs eligible for custom sections. */
+    nativeThreads: HostObservable<ReadonlySet<SessionId>>;
+    /** Session IDs that currently have an in-flight custom section move request. */
+    movingSectionSessions: HostObservable<ReadonlySet<SessionId>>;
   };
   /** Open the browser search and focus its input. */
   requestSearch: () => void;
@@ -314,6 +326,11 @@ export type WorkspaceBrowserInjected = {
   requestSessionRename: (sessionId: SessionId, currentTitle: string) => void;
   /** Tell the user an archived row cannot be opened (a click on it). */
   notifyArchivedNotOpenable: () => void;
+  /** Pin or unpin a Workspace in the shared sidebar projection. */
+  setWorkspacePinned?: ((workspaceId: WorkspaceId, pinned: boolean) => Promise<void>) | undefined;
+  /** Move a local Codex project into a native sidebar section, or back to Workspaces. */
+  moveWorkspaceToSection?:
+    ((workspaceId: WorkspaceId, sectionId: string | null) => Promise<void>) | undefined;
   /** Rename a Host Workspace (rejects on name conflict; resolves on durability). */
   renameWorkspace: (workspaceId: WorkspaceId, title: string) => Promise<void>;
   /** Delete only a Host Workspace registration; directory and Session logs remain. */
@@ -330,6 +347,11 @@ export type WorkspaceBrowserInjected = {
   unarchiveSession: (sessionId: SessionId) => Promise<void>;
   /** Adopt a picked host directory as a real Workspace before targeting a Session. */
   createWorkspace: (input: { path: string }) => Promise<WorkspaceView>;
+  requestManageThreadSection?: (request: ThreadSectionManageRequest) => void;
+  /** Move a session into, within, or out of a custom section under a per-session in-flight lock. */
+  moveSessionToSection?: (payload: SectionMovePayload) => Promise<SectionMoveOutcome>;
+  /** Publish the sidebar's active Host/Workspace-filtered session IDs for row menu actions. */
+  setScopedSessionIds?: (ids: ReadonlySet<SessionId> | null) => void;
 };
 
 /** The browser's declared viewing store handle, shared with the row actions that write view state. */
@@ -350,14 +372,17 @@ export type SessionRowActionProps<Injected extends object = object> =
 /** One transient Workspace notice rendered by the overlay toast entry. */
 export type RowToast =
   | { kind: "archived" | "stoppedAndArchived"; sessionId: SessionId; failedChildren?: number }
+  | { kind: "deleted"; failedChildren?: number }
   | { kind: "archiveFailed"; message: string }
   | { kind: "unarchiveFailed"; message: string }
+  | { kind: "deleteFailed"; message: string }
   | { kind: "pinFailed"; message: string }
   | { kind: "unpinFailed"; message: string }
   | { kind: "archivedNotOpenable" }
   | { kind: "defaultWorkspaceFailed" }
   | { kind: "sessionLinkCopied" }
   | { kind: "sessionLinkCopyFailed" }
+  | { kind: "sectionSyncPending" }
   /**
    * An explicit New Session request that failed. `message` is untranslated:
    * a Host refusal as `code: message` — the stable code stays in the copy so
@@ -365,7 +390,9 @@ export type RowToast =
    */
   | { kind: "createFailed"; message: string }
   | { kind: "forkFailed"; message: string }
-  | { kind: "recentVisitsStorageFailed" };
+  | { kind: "recentVisitsStorageFailed" }
+  | { kind: "sectionMoveUnknown" }
+  | { kind: "sectionMoveFailed"; message: string };
 
 /** The notice on display; `seq` keys remounts so a repeated notice restarts its hold. */
 export type RowToastState = RowToast & { seq: number };
@@ -424,6 +451,26 @@ export interface ArchiveChildrenInjected {
   choose: (request: ArchiveChildrenRequest, includeChildren: boolean) => void;
 }
 
+/** Delete action share (menu row): opens the delete confirmation dialog. */
+export interface DeleteSessionInjected {
+  requestSessionDelete: (sessionId: SessionId) => void;
+}
+
+/** A Session delete confirmation request, optionally including display-tree descendants. */
+export interface DeleteSessionRequest {
+  sessionId: SessionId;
+  title: string;
+  running: boolean;
+  children: readonly { id: SessionId; title: string; running: boolean }[];
+}
+
+/** Delete confirmation dialog share. */
+export interface DeleteSessionDialogInjected {
+  hooks: { deleteRequest: HostObservable<DeleteSessionRequest | null> };
+  dismiss: () => void;
+  deleteSession: (request: DeleteSessionRequest, includeChildren: boolean) => Promise<void>;
+}
+
 /**
  * A stop-and-archive confirmation the archive action asked for: the Host
  * refused the plain archive because this work still runs.
@@ -473,6 +520,12 @@ export interface SessionDraftReference extends HostObservable<boolean> {
 export interface ReferenceSessionInjected {
   /** Product-owned eligibility and structured insertion; must not navigate or acquire history. */
   prepareDraftReference(sessionId: SessionId): SessionDraftReference | undefined;
+}
+
+/** Manual unread action for an unarchived Session outside the main view. */
+export interface MarkSessionUnreadInjected {
+  hooks: { archived: HostObservable<ReadonlySet<SessionId>> };
+  markCompletionUnread: (sessionId: SessionId) => void;
 }
 
 /** Fork action share. */
@@ -532,6 +585,12 @@ export type SessionArchiveConfirmProps = PropsRuntime<"shell.overlay"> &
   PropsLocale<"workspace"> &
   Omit<SessionArchiveConfirmInjected, "hooks"> &
   PropsHooks<SessionArchiveConfirmInjected["hooks"]>;
+
+/** Props of the delete-session dialog entry in `shell.overlay`. */
+export type DeleteSessionDialogProps = PropsRuntime<"shell.overlay"> &
+  PropsLocale<"workspace"> &
+  Omit<DeleteSessionDialogInjected, "hooks"> &
+  PropsHooks<DeleteSessionDialogInjected["hooks"]>;
 
 /**
  * Props of the row toast entry in `shell.overlay`. The declared viewing store

@@ -4,8 +4,11 @@ import {
   clientChannelResponseSchema,
   clientSnapshotRequestSchema,
   CLIENT_REQUEST_LIMIT_BYTES,
+  THREAD_SECTION_CAPABILITY,
   isHostExtensionManagementMethod,
   PEER_DELEGATION_CHANNEL_METHOD,
+  PRODUCT_TELEMETRY_SET_METHOD,
+  PRODUCT_TELEMETRY_SIGNAL_METHOD,
 } from "@codexhost/shared-contracts";
 import type { ChHostClient } from "./ch-host-client.ts";
 import { compressResponse } from "./compression.ts";
@@ -55,6 +58,7 @@ export async function serveChClientGateway(
             sequence: Number(url.searchParams.get("after")),
           })
         : undefined;
+      const supportsSections = url.searchParams.get(THREAD_SECTION_CAPABILITY) === "1";
       const stop = channel.subscribe((event) => {
         if (event.type === "connection") {
           if (!event.online && !response.writableEnded && !response.destroyed) {
@@ -79,7 +83,12 @@ export async function serveChClientGateway(
           response.destroy();
           return;
         }
-        response.write(JSON.stringify(event) + "\n");
+        // Legacy clients still need to advance the cursor for hidden section invalidations.
+        const frame =
+          event.type === "sections-changed" && !supportsSections
+            ? { type: "hello", version: 1, cursor: event.cursor, reset: true }
+            : event;
+        response.write(JSON.stringify(frame) + "\n");
       }, after);
       const heartbeat = setInterval(() => {
         if (response.headersSent && !response.writableEnded) response.write("\n");
@@ -124,6 +133,24 @@ export async function serveChClientGateway(
           error: {
             code: -32601,
             message: "Peer delegation must use /api/peer/v1/delegation",
+          },
+        });
+        return;
+      }
+      if (input.method === PRODUCT_TELEMETRY_SIGNAL_METHOD) {
+        await reply(403, {
+          error: {
+            code: -32601,
+            message: "Telemetry signal ingestion is internal to the Web server",
+          },
+        });
+        return;
+      }
+      if (!authenticated && input.method === PRODUCT_TELEMETRY_SET_METHOD) {
+        await reply(403, {
+          error: {
+            code: -32000,
+            message: "Authentication must be enabled to change telemetry settings.",
           },
         });
         return;
