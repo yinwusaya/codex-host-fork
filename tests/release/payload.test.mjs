@@ -122,14 +122,18 @@ describe("release Payload", () => {
       const paths = await validatePayload({ payloadRoot: root, target, root: "/repo/source" });
       expect(paths).toEqual(expectedPayloadPaths(target));
       expect(paths).toHaveLength(
-        38 + preinstalledHarnessPluginPaths().length + expectedWebPaths(target).length,
+        39 + preinstalledHarnessPluginPaths().length + expectedWebPaths(target).length,
       );
       expect(expectedPayloadPaths(releaseTarget("windows-x64"))).toHaveLength(
-        37 +
+        38 +
           preinstalledHarnessPluginPaths().length +
           expectedWebPaths(releaseTarget("windows-x64")).length,
       );
       expect(paths).toContain("licenses/tailwindcss-LICENSE.txt");
+      expect(paths).toContain("licenses/yaml-LICENSE.txt");
+      expect(expectedPayloadPaths(releaseTarget("windows-x64"))).toContain(
+        "licenses/yaml-LICENSE.txt",
+      );
       expect(paths).toContain("app/plugins/enabled.json");
       expect(paths).toContain("app/console-server.mjs");
       expect(paths).toContain("app/console-web.js");

@@ -49,6 +49,8 @@ import {
   writeRequest,
   requiredMessageId,
   readJsonLine,
+  messageParams,
+  turnEvent,
 } from "./app-server-host-fixture.js";
 
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -803,7 +805,7 @@ describe("public authenticated owner channel", () => {
   it("broadcasts Web dequeue and requeue to the GUI without executing the removed text", async () => {
     const { fixture, a, b } = await setup();
     const id = await startPiThread(fixture);
-    await startPiTurn(fixture, id);
+    const activeTurnId = await startPiTurn(fixture, id);
     writeRequest(fixture.desktopInput, {
       id: 811,
       method: "thread/queue/add",
@@ -857,18 +859,32 @@ describe("public authenticated owner channel", () => {
     const items = (await b.snapshot(id)).queue?.items;
     expect(items).toHaveLength(1);
     expect(items?.[0]?.id).not.toBe(item.id);
-    const execute = vi.spyOn(current(fixture), "execute");
     current(fixture).succeedTurn();
-    await vi.waitFor(() =>
-      expect(execute).toHaveBeenCalledWith(
-        expect.objectContaining({
-          type: "turn.start",
-          input: [{ type: "text", text: "new queued text" }],
-        }),
-      ),
+    const next = await fixture.collector.waitFor(
+      (message) =>
+        message.method === "turn/started" &&
+        messageParams(message).threadId === id &&
+        !turnEvent(message, "turn/started", activeTurnId),
     );
-    expect(execute).toHaveBeenCalledTimes(1);
+    const turn = messageParams(next).turn;
+    assert(turn && typeof turn === "object" && !Array.isArray(turn) && typeof turn.id === "string");
+    const nextTurnId = turn.id;
+    const submitted = await fixture.collector.waitFor(
+      (message) =>
+        turnEvent(message, "item/started", nextTurnId) &&
+        (messageParams(message).item as { type?: string } | undefined)?.type === "userMessage",
+    );
+    expect(submitted).toMatchObject({
+      params: {
+        item: {
+          clientId: "edited-submission",
+          content: [{ type: "text", text: "new queued text" }],
+        },
+      },
+    });
     current(fixture).succeedTurn();
+    await fixture.collector.waitFor((message) => turnEvent(message, "turn/completed", nextTurnId));
+    expect((await b.snapshot(id)).queue?.items).toEqual([]);
   });
   it("projects native queue text arrays without discarding annotations or image inputs", async () => {
     const { fixture, a } = await setup();
