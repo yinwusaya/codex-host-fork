@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   loadCatalog,
@@ -678,6 +679,21 @@ export class RemoteSessions {
     const peerSource = this.peers?.source(draft.target.hostId);
     if (peerSource) return () => peerSource.catalog.models();
     return () => loadCatalog(draft.target, (op) => this.invoke(op));
+  }
+  private loadDraftPermissions(draft: RemoteProjectDraft) {
+    return draft.loadPermissions(this.draftCatalogLoader(draft), () => {
+      const source = this.peers?.source(draft.target.hostId);
+      return source
+        ? source.catalog.inspect("codex", draft.target.cwd)
+        : this.invoke({ kind: "inspectHarness", ...draft.target, harnessId: "codex" });
+    });
+  }
+  private publishDraftSelection(draft: RemoteProjectDraft): void {
+    const summary = this.draftSummary(draft);
+    this.events.emit("api-session/added", summary);
+    for (const sink of this.controls)
+      for (const [key, value] of Object.entries(summary.projections.values))
+        sink.push({ type: "projection", sessionId: draft.id, key, value, seq: 0 });
   }
   private async invoke(
     operation: RemoteSessionOperation,
@@ -2165,22 +2181,40 @@ export class RemoteSessions {
     if (!entry.epoch) throw new RpcError("remote/offline", "Remote connection changed");
     const configuration = modelConfiguration(entry);
     const epoch = entry.epoch;
-    let result: unknown;
+    const nativePermissionMode =
+      configuration.owner === "codex" && "permissionModeId" in setting
+        ? setting.permissionModeId
+        : undefined;
+    let confirmed: ReturnType<typeof harnessConfigurationStateSchema.safeParse> | undefined;
     try {
-      result = await this.invoke({
+      const result = await this.invoke({
         kind: "configure",
         ...entry.identity,
         epoch,
         ...setting,
       });
+      confirmed = harnessConfigurationStateSchema.safeParse(result);
+      if (
+        nativePermissionMode !== undefined &&
+        (!confirmed.success || confirmed.data.effectivePermissionModeId !== nativePermissionMode)
+      ) {
+        confirmed = undefined;
+        throw new RpcError(
+          "session/permission-unavailable",
+          "Remote Codex did not confirm the permission mode.",
+        );
+      }
     } finally {
       // Invalidate a read that started before the native mutation settled. The
       // caller refreshes after this wait, so an acknowledged write cannot be
       // overwritten by its pre-mutation snapshot.
       entry.configurationRevision++;
       await entry.reading?.catch(() => undefined);
-      if (entry.epoch === epoch && entry.controls) {
-        const confirmed = harnessConfigurationStateSchema.safeParse(result);
+      if (
+        entry.epoch === epoch &&
+        entry.controls &&
+        (nativePermissionMode === undefined || confirmed?.success)
+      ) {
         // Retain ownership, not pre-mutation effective settings. Missing or
         // malformed confirmations leave those settings unknown until inspected.
         delete entry.controls.nativeModelWithoutTier;
@@ -2194,11 +2228,16 @@ export class RemoteSessions {
               }
             : { owner: "codex" as const }),
           locked: true,
-          ...(confirmed.success ? confirmed.data : {}),
+          ...(confirmed?.success ? confirmed.data : {}),
         };
         if (entry.view) applyRemoteControls(entry, entry.view);
       }
     }
+    if (nativePermissionMode !== undefined && entry.epoch !== epoch)
+      throw new RpcError(
+        "remote/connection-changed",
+        "Remote connection changed during configuration",
+      );
   }
   private syncArchives(): string[] {
     const ids = [...this.entries].filter(([, entry]) => entry.archived).map(([id]) => id);
@@ -3209,7 +3248,22 @@ export class RemoteSessions {
           case "session/modelCatalog":
             return draft.catalog(this.draftCatalogLoader(draft));
           case "session/projections":
+            await this.loadDraftPermissions(draft);
             return this.draftSummary(draft).projections;
+          case "commands/execute": {
+            const modeId =
+              typeof input.line === "string" &&
+              /^\/permission\s+(\S+)$/u.exec(input.line.trim())?.[1];
+            if (!modeId || !this.draftOnline(draft.target.hostId))
+              throw new RpcError(
+                "session/permission-unavailable",
+                "Remote draft permission is unavailable.",
+              );
+            await this.loadDraftPermissions(draft);
+            draft.selectPermission(modeId);
+            this.publishDraftSelection(draft);
+            return { commandId: randomUUID(), result: { kind: "success", text: modeId } };
+          }
           case "codexhost/skills/list":
             return this.listDraftSkills(draft);
           case "codexhost/threadCommands":
@@ -3229,11 +3283,8 @@ export class RemoteSessions {
           }
           case "session/selectModel": {
             await draft.select(input, this.draftCatalogLoader(draft));
-            const summary = this.draftSummary(draft);
-            this.events.emit("api-session/added", summary);
-            for (const sink of this.controls)
-              for (const [key, value] of Object.entries(summary.projections.values))
-                sink.push({ type: "projection", sessionId: id, key, value, seq: 0 });
+            await this.loadDraftPermissions(draft);
+            this.publishDraftSelection(draft);
             return {};
           }
           case "workspace/deleteSession":
@@ -3283,6 +3334,8 @@ export class RemoteSessions {
       const draft = this.drafts.get(id);
       if (draft && !draft.canonicalId) {
         draft.lastUsed = Date.now();
+        await this.loadDraftPermissions(draft);
+        if (sink.closed) return true;
         const online = this.draftOnline(draft.target.hostId);
         draft.follow(
           sink,

@@ -26,9 +26,15 @@ beforeEach(async () => {
   root = path.join(directory, "host-extensions");
 });
 afterEach(async () => {
-  await Promise.all(controllers.splice(0).map((controller) => controller.close()));
+  await Promise.all(controllers.splice(0).map(closeController));
   await rm(directory, { recursive: true, force: true });
 });
+
+async function closeController(controller: RendererDesktopExtensions): Promise<void> {
+  // Queue a refresh before closing so its promise covers in-flight diagnostics writes.
+  const queued = controller.refresh();
+  await Promise.all([controller.close(), queued]);
+}
 
 async function install(id: string, script: string, slots: string[] = []) {
   return installZip(
@@ -457,7 +463,7 @@ it("leaves offline reloads extension-free and reconnects from the latest selecti
   online.attach("target", old);
   await online.refresh();
   expect(Object.keys(old.state)).toEqual(["tree", "badge"]);
-  await Promise.all([online.close(), old.close()]);
+  await Promise.all([closeController(online), old.close()]);
   await updateHostExtensionConfiguration(directory, { action: "disable", id: "tree" });
   old.reset();
   expect(old.state).toEqual({});
@@ -475,7 +481,7 @@ it("reads before injecting on restart and clears the registered and live snapsho
   const old = fakeRenderer();
   first.attach("target", old);
   await first.refresh();
-  await first.close();
+  await closeController(first);
   const second = controller();
   const active = fakeRenderer(old.state);
   second.attach("target", active);
@@ -487,7 +493,7 @@ it("reads before injecting on restart and clears the registered and live snapsho
   await second.refresh();
   expect(active.pages.size).toBe(0);
   expect(active.state).toEqual({});
-  await second.close();
+  await closeController(second);
   const third = controller();
   const recovered = fakeRenderer();
   third.attach("target", recovered);

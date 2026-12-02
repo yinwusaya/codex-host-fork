@@ -176,22 +176,31 @@ export function viewHarnessId(entry: RemoteControlsEntry): string {
   return "remote";
 }
 
+function remotePermissionView(entry: RemoteControlsEntry) {
+  const configuration = entry.controls?.configuration;
+  const inspection = entry.controls?.inspection;
+  if (!configuration || !inspection) return null;
+  const native = nativePermissionView(
+    configuration.owner === "codex" ? "codex" : configuration.harnessId,
+    inspection as Inspection,
+    true,
+  );
+  if (configuration.owner === "codex" && native.catalog) {
+    native.catalog = {
+      ...native.catalog,
+      modes: native.catalog.modes.map((mode) =>
+        mode.id === ":danger-full-access" ? { ...mode, dangerous: true } : mode,
+      ),
+    };
+  }
+  return native;
+}
+
 export function applyRemoteControls(entry: RemoteControlsEntry, view: ChThreadView): void {
   const configuration = entry.controls?.configuration;
-  const external = configuration?.owner === "external" ? configuration : undefined;
-  const inspection = entry.controls?.inspection;
-  const nativePermissions =
-    external && inspection
-      ? nativePermissionView(
-          external.harnessId,
-          inspection as Inspection,
-          true,
-          inspection.status === "ready" ? inspection.capabilities.configuration : undefined,
-        )
-      : null;
-  view.log.setProjection("nativePermissions", nativePermissions);
+  view.log.setProjection("nativePermissions", remotePermissionView(entry));
   view.log.setProjection("permissions", {
-    currentValue: external?.effectivePermissionModeId ?? "",
+    currentValue: configuration?.effectivePermissionModeId ?? "",
   });
   const selection =
     configuration?.effectiveModel === undefined
@@ -204,16 +213,6 @@ export function applyRemoteControls(entry: RemoteControlsEntry, view: ChThreadVi
             : {}),
         };
   view.log.setProjection("modelSelection", { lastUsed: selection, next: selection });
-}
-
-export function externalConfiguration(entry: RemoteControlsEntry): ExternalThreadInspection {
-  const configuration = entry.controls?.configuration;
-  if (!configuration || configuration.owner !== "external")
-    throw new RpcError(
-      "remote/unsupported",
-      "Remote Harness configuration is unavailable for this Thread.",
-    );
-  return configuration;
 }
 
 export function modelConfiguration(entry: RemoteControlsEntry) {
@@ -324,22 +323,9 @@ export async function executeRemoteCommand(
   if (typeof request.line !== "string") return undefined;
   const match = /^\/permission\s+(.+)$/u.exec(request.line);
   if (!match) return undefined;
-  const configuration = externalConfiguration(entry);
-  const inspection = entry.controls?.inspection;
-  const permissionView =
-    inspection === undefined
-      ? null
-      : nativePermissionView(
-          configuration.harnessId,
-          inspection as Inspection,
-          true,
-          inspection.status === "ready" ? inspection.capabilities.configuration : undefined,
-        );
+  const permissionView = remotePermissionView(entry);
   const modeId = match[1]?.trim() ?? "";
-  const mode =
-    inspection?.status === "ready"
-      ? inspection.permissionModes?.modes.find((value) => value.id === modeId)
-      : undefined;
+  const mode = permissionView?.catalog?.modes.find((value) => value.id === modeId);
   if (!permissionView?.selectable || permissionView.locked || !mode)
     throw new RpcError(
       "session/permission-unavailable",

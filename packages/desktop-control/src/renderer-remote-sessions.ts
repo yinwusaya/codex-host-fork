@@ -226,6 +226,9 @@ export async function rendererRemoteSession(
         cwd: operation.cwd,
         historyMode: "paginated",
         model: operation.model,
+        ...(operation.harnessId === "codex" && operation.permissionModeId
+          ? { permissions: operation.permissionModeId }
+          : {}),
         ...(operation.serviceTier ? { serviceTier: operation.serviceTier } : {}),
         ...(operation.reasoningEffort
           ? { config: { model_reasoning_effort: operation.reasoningEffort } }

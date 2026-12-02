@@ -7,11 +7,13 @@ import {
   harnessModelRefFromKey,
   harnessModelRefKey,
   harnessPluginRouteSchema,
+  type HarnessInspection,
   type RemoteSessionOperation,
 } from "@codexhost/shared-contracts";
 import { groupOf } from "./harnesses.ts";
 import { type ModelSelection } from "./ch-harness-catalog.ts";
 import { defaultProjections } from "./session-log.ts";
+import { nativePermissionView } from "./session-presentation.ts";
 import { RpcError, type StreamSink } from "./transport.ts";
 import { WEB_IMAGE_LIMITS } from "./web-images.ts";
 
@@ -80,6 +82,10 @@ export class RemoteProjectDraft {
   selection?: ModelSelection;
   private selectedHarnessName?: string;
   private catalogRequest?: Promise<RemoteDraftCatalog>;
+  private permissionModeId?: string;
+  private permissionsRequest?: Promise<HarnessInspection | undefined>;
+  private codexPermissions?: ReturnType<typeof nativePermissionView>;
+  private defaultHarnessId?: string;
   submission?: { key: string; result: Promise<unknown> };
   canonicalId?: string;
   uploadScope?: string;
@@ -100,6 +106,9 @@ export class RemoteProjectDraft {
   }
   invalidateCatalog(): void {
     delete this.catalogRequest;
+    delete this.permissionsRequest;
+    delete this.codexPermissions;
+    delete this.defaultHarnessId;
   }
   catalog(load: RemoteDraftCatalogLoader) {
     this.catalogRequest ??= this.invokeCatalogLoader(load).catch((error: unknown) => {
@@ -133,7 +142,46 @@ export class RemoteProjectDraft {
         ? { reasoningEffort: request.reasoningEffort }
         : {}),
     };
+    if (group.id !== "codex") delete this.permissionModeId;
     this.selectedHarnessName = group.name;
+  }
+  async loadPermissions(load: RemoteDraftCatalogLoader, inspect: () => Promise<unknown>) {
+    const catalog = await this.catalog(load).catch(() => undefined);
+    if (catalog?.default) this.defaultHarnessId = catalog.default.provider;
+    if ((this.selection?.provider ?? this.defaultHarnessId) !== "codex") return;
+    const pending = (this.permissionsRequest ??= inspect()
+      .then((value) => harnessInspectionSchema.parse(value))
+      .catch(() => undefined));
+    const inspection = await pending;
+    if (this.permissionsRequest !== pending) return;
+    if (!inspection || inspection.status !== "ready") {
+      delete this.permissionsRequest;
+      return;
+    }
+    const view = nativePermissionView("codex", inspection, false);
+    if (view.catalog)
+      view.catalog = {
+        ...view.catalog,
+        modes: view.catalog.modes.map((mode) =>
+          mode.id === ":danger-full-access" ? { ...mode, dangerous: true } : mode,
+        ),
+      };
+    this.codexPermissions = view;
+  }
+  selectPermission(modeId: string): void {
+    if (this.submission)
+      throw new RpcError("session/busy", "The first message is already being sent.");
+    if (!this.permissionView()?.catalog?.modes.some((mode) => mode.id === modeId))
+      throw new RpcError(
+        "session/permission-unavailable",
+        "Choose an available remote permission mode.",
+      );
+    this.permissionModeId = modeId;
+  }
+  private permissionView() {
+    return (this.selection?.provider ?? this.defaultHarnessId) === "codex"
+      ? this.codexPermissions
+      : undefined;
   }
   async startOperation(load: RemoteDraftCatalogLoader): Promise<RemoteSessionOperation> {
     const selection: ModelSelection | undefined =
@@ -158,6 +206,7 @@ export class RemoteProjectDraft {
     return {
       ...base,
       model: ref.id,
+      ...(this.permissionModeId ? { permissionModeId: this.permissionModeId } : {}),
       ...(ref.serviceTier ? { serviceTier: ref.serviceTier } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
     };
@@ -175,6 +224,8 @@ export class RemoteProjectDraft {
         asOfSeq: 0,
         values: {
           ...defaultProjections(),
+          nativePermissions: online ? (this.permissionView() ?? null) : null,
+          permissions: { currentValue: this.permissionModeId ?? "" },
           modelSelection: { lastUsed: null, next: this.selection ?? null },
           ...(this.selection
             ? {

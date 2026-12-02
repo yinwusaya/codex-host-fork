@@ -825,6 +825,7 @@ it("serves cached remote projections and pages without refreshing or cancelling 
 });
 
 interface ExternalControlsFixtureOptions {
+  codex?: boolean;
   modelThinkingAfterConfigure?: string;
   configureResult?: unknown;
   beforeConfigure?: (
@@ -840,12 +841,12 @@ function externalControlsFixture(options: ExternalControlsFixtureOptions = {}) {
   let includeMetadata = true;
   let modelId = "claude-model-v1.ZmFibGU";
   let thinkingOptionId = "medium";
-  let permissionModeId = "default";
+  let permissionModeId = options.codex ? ":read-only" : "default";
   const row = {
     id: "claude-thread",
     cwd: "/private/remote",
     name: "Claude remote",
-    modelProvider: "codexhost",
+    modelProvider: options.codex ? "openai" : "codexhost",
     createdAt: 1,
     updatedAt: 2,
     status: { type: "idle" },
@@ -888,13 +889,22 @@ function externalControlsFixture(options: ExternalControlsFixtureOptions = {}) {
       ],
       defaultThinkingOptionId: "medium",
     },
-    permissionModes: {
-      modes: [
-        { id: "default", label: "Default" },
-        { id: "bypassPermissions", label: "Bypass permissions" },
-      ],
-      defaultModeId: "default",
-    },
+    permissionModes: options.codex
+      ? {
+          modes: [
+            { id: ":read-only", label: "Read only" },
+            { id: ":workspace", label: "Workspace write" },
+            { id: ":danger-full-access", label: "Full access" },
+          ],
+          defaultModeId: ":read-only",
+        }
+      : {
+          modes: [
+            { id: "default", label: "Default" },
+            { id: "bypassPermissions", label: "Bypass permissions" },
+          ],
+          defaultModeId: "default",
+        },
     capabilities: {
       configuration: {
         selectModel: true,
@@ -934,7 +944,15 @@ function externalControlsFixture(options: ExternalControlsFixtureOptions = {}) {
       const snapshot = {
         result: { thread: { ...row, status: { ...row.status }, turns: [...row.turns] } },
         epoch: "claude-epoch",
-        ...(includeMetadata ? { configuration: configuration(), inspection, harness } : {}),
+        ...(includeMetadata
+          ? {
+              configuration: options.codex
+                ? { owner: "codex", locked: true, effectivePermissionModeId: permissionModeId }
+                : configuration(),
+              inspection,
+              harness,
+            }
+          : {}),
         requests: [],
       };
       const gate = options.takeNextReadGate?.();
@@ -979,6 +997,60 @@ function externalControlsFixture(options: ExternalControlsFixtureOptions = {}) {
       rpc.dispatch(method, { args: { request: { sessionId: id, ...request } } }),
   };
 }
+
+it("projects remote Codex permissions and selects only a confirmed advertised mode", async (t) => {
+  const fixture = externalControlsFixture({ codex: true });
+  t.after(() => fixture.remote.close());
+  const view = await fixture.remote.read(fixture.id);
+  assert.deepEqual(view.log.projections.permissions, { currentValue: ":read-only" });
+  assert.deepEqual(view.log.projections.nativePermissions, {
+    harnessId: "codex",
+    catalog: {
+      modes: [
+        { id: ":read-only", label: "Read only" },
+        { id: ":workspace", label: "Workspace write" },
+        { id: ":danger-full-access", label: "Full access", dangerous: true },
+      ],
+      defaultModeId: ":read-only",
+    },
+    scope: "live",
+    selectable: true,
+    locked: false,
+  });
+
+  const rejected = await fixture.call("commands/execute", { line: "/permission :unadvertised" });
+  assert.equal(rejected.ok, false);
+  assert.equal(
+    fixture.calls.some((operation) => operation.kind === "configure"),
+    false,
+  );
+
+  const result = await fixture.call("commands/execute", { line: "/permission :workspace" });
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.deepEqual(
+    fixture.calls.find((operation) => operation.kind === "configure"),
+    {
+      kind: "configure",
+      hostId: "remote-control:claude",
+      threadId: "claude-thread",
+      epoch: "claude-epoch",
+      permissionModeId: ":workspace",
+    },
+  );
+  assert.deepEqual(view.log.projections.permissions, { currentValue: ":workspace" });
+});
+
+it("does not show an unconfirmed remote Codex permission change", async (t) => {
+  const fixture = externalControlsFixture({
+    codex: true,
+    configureResult: { effectivePermissionModeId: ":read-only" },
+  });
+  t.after(() => fixture.remote.close());
+  const view = await fixture.remote.read(fixture.id);
+  const result = await fixture.call("commands/execute", { line: "/permission :workspace" });
+  assert.equal(result.ok, false);
+  assert.deepEqual(view.log.projections.permissions, { currentValue: ":read-only" });
+});
 
 it("projects remote Harness controls and derives its catalog from remote inspection", async (t) => {
   const fixture = externalControlsFixture();
