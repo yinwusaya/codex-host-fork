@@ -561,7 +561,7 @@ function updatesPage(
       };
 
       const appendServiceStopOutput = (status: UpdateStatus | null): void => {
-        if (!status?.serviceStopOutput) return;
+        if (status?.phase !== "failed" || !status.serviceStopOutput) return;
         const output = document.createElement("pre");
         output.className = "settings-update-service-stop-output";
         output.textContent = status.serviceStopOutput;
@@ -779,7 +779,7 @@ function updatesPage(
           !backgroundFailed &&
           !stagedReady &&
           !backgroundDownloading &&
-          !result.status?.serviceStopOutput &&
+          !(result.status?.phase === "failed" && result.status.serviceStopOutput) &&
           result.updateAvailable &&
           result.installationAvailable;
         if (inlineUpdate) panel.dataset.inline = "";

@@ -101,6 +101,7 @@ import { threadTreeOrderSource, workspaceTreeMembers } from "../thread-tree-orde
 import { ActivityFilterIcon, ActivityViewList } from "./ActivityViewList.tsx";
 import { ThreadTreeViewProvider, useThreadTreeView } from "./ThreadTreeView.tsx";
 import { ProjectRowItem, SearchResultItem, SessionNodeItem } from "./Rows.tsx";
+import { ProjectDefaultHarnessDialog } from "./ProjectDefaultHarnessDialog.tsx";
 import { ThreadTreeRows } from "./ThreadTreeControls.tsx";
 import { AnimatedRows } from "./AnimatedRows.tsx";
 import { PinnedSection } from "./PinnedSection.tsx";
@@ -337,6 +338,7 @@ function sessionDragOrder(
   rows: readonly SessionNode[],
   drag: DragState,
   over: NonNullable<DragState["over"]>,
+  partitionByPinned = true,
 ): SessionId[] | undefined {
   const source = rows.find((row) => row.id === drag.sessionId);
   const target = rows.find((row) => row.id === over.id);
@@ -344,13 +346,12 @@ function sessionDragOrder(
     source === undefined ||
     target === undefined ||
     source.blank ||
-    source.pinned !== drag.pinned ||
-    target.pinned !== drag.pinned ||
+    (partitionByPinned && (source.pinned !== drag.pinned || target.pinned !== drag.pinned)) ||
     source.id === target.id ||
     !order.includes(source.id)
   )
     return;
-  const section = rows.filter((row) => row.pinned === drag.pinned);
+  const section = partitionByPinned ? rows.filter((row) => row.pinned === drag.pinned) : rows;
   const sourceIndex = section.findIndex((row) => row.id === source.id);
   const withoutSource = section.filter((row) => row.id !== source.id);
   const insertAt =
@@ -448,6 +449,11 @@ type SessionTreeProps = Pick<
     onLeaveArchivedOnly: () => void;
     /** Open the browser-owned rename dialog for a real Workspace group. */
     onRenameRequest: (workspaceId: WorkspaceId, currentTitle: string) => void;
+    onDefaultHarnessRequest: (
+      workspaceId: WorkspaceId,
+      title: string,
+      returnFocusTo: HTMLElement | null,
+    ) => void;
     /** Open the browser-owned delete-confirmation dialog for a real Workspace group. */
     onDeleteRequest: (workspaceId: WorkspaceId, currentTitle: string) => void;
     /** Open the rename dialog for a Session. */
@@ -524,6 +530,7 @@ function SessionTree({
   setAllWorkspacesShown,
   usePanelInfo,
   onRenameRequest,
+  onDefaultHarnessRequest,
   onDeleteRequest,
   onSessionRenameRequest,
   renderSlot,
@@ -735,6 +742,7 @@ function SessionTree({
       sessionLimits[group.key] ?? GROUP_INITIAL_ROWS,
       current,
       revealSessionId,
+      { keepPinned: group.key !== UNGROUPED_KEY },
     );
   const commitSessionDrag = (activeDrag: DragState, over: NonNullable<DragState["over"]>): void => {
     if (sessionDropCommitted.current) return;
@@ -866,6 +874,12 @@ function SessionTree({
     [list, rowState, statuses, forestRoots],
   );
   const showPinnedSection = pinnedRows.length > 0 || pinnedGroups.length > 0;
+  const revealHandledByPinned =
+    pinnedSectionExpanded &&
+    revealSessionId !== undefined &&
+    pinnedRows.some(
+      (root) => root.id === revealSessionId || root.tree?.descendantIds.includes(revealSessionId),
+    );
   const rowKeys: string[] = [];
   if (showPinnedSection) {
     rowKeys.push(`section:${PINNED_SECTION_KEY}`);
@@ -1076,11 +1090,19 @@ function SessionTree({
                   }
                 : undefined
             }
-            actions={{
-              ...(canMoveToSection ? { moveToSection: () => setSectionMoveId(workspaceId) } : {}),
-              rename: () => onRenameRequest(workspaceId, group.label),
-              delete: () => onDeleteRequest(workspaceId, group.label),
-            }}
+            actions={
+              localWorkspace
+                ? {
+                    ...(canMoveToSection
+                      ? { moveToSection: () => setSectionMoveId(workspaceId) }
+                      : {}),
+                    rename: () => onRenameRequest(workspaceId, group.label),
+                    defaultHarness: (returnFocusTo) =>
+                      onDefaultHarnessRequest(workspaceId, group.label, returnFocusTo),
+                    delete: () => onDeleteRequest(workspaceId, group.label),
+                  }
+                : undefined
+            }
           />
         )}
         {childRows.length > 0 && <div role="group">{childRows}</div>}
@@ -1207,7 +1229,9 @@ function SessionTree({
                     onRenameRequest={onSessionRenameRequest}
                     renderSlot={renderSlot}
                     onReveal={
-                      node.id === revealSessionId && group.key === revealGroup
+                      node.id === revealSessionId &&
+                      group.key === revealGroup &&
+                      !revealHandledByPinned
                         ? () => {
                             onSessionRevealed(node.id);
                           }
@@ -1625,9 +1649,9 @@ function FlatList({
   );
   const rows = useMemo(
     () =>
-      deriveFlat(list, sessionIds, rowState, statuses, forestRoots).filter(
-        (node) => !node.pinned && !rowState.sectionedSessionIds?.has(node.id),
-      ),
+      deriveFlat(list, sessionIds, rowState, statuses, forestRoots, {
+        floatPinned: false,
+      }).filter((node) => !rowState.sectionedSessionIds?.has(node.id)),
     [list, sessionIds, rowState, statuses, forestRoots],
   );
   const pinnedRows = useMemo(
@@ -1640,6 +1664,12 @@ function FlatList({
   const [drag, setDrag] = useState<DragState | null>(null);
   const dropCommitted = useRef(false);
   const pinnedSectionExpanded = sectionExpanded(sectionExpansion, PINNED_SECTION_KEY);
+  const revealHandledByPinned =
+    pinnedSectionExpanded &&
+    revealSessionId !== undefined &&
+    pinnedRows.some(
+      (root) => root.id === revealSessionId || root.tree?.descendantIds.includes(revealSessionId),
+    );
   const nativeLayout = useMemo(
     () =>
       nativeSectionLayout(nativeSections, list, rowState, statuses, sectionExpansion, forestRoots),
@@ -1672,14 +1702,15 @@ function FlatList({
   const currentId = panelActive
     ? undefined
     : Object.values(list.byId).find((session) => (session.retainedBy.mainView ?? 0) > 0)?.id;
-  const visible = sidebarWindow(rows, limit, currentId, revealSessionId);
+  const visible = sidebarWindow(rows, limit, currentId, revealSessionId, { keepPinned: false });
   const hasOverflow =
-    sidebarWindow(rows, SIDEBAR_PAGE_ROWS, currentId, revealSessionId).hiddenCount > 0;
+    sidebarWindow(rows, SIDEBAR_PAGE_ROWS, currentId, revealSessionId, { keepPinned: false })
+      .hiddenCount > 0;
   const commitDrag = (activeDrag: DragState, over: NonNullable<DragState["over"]>): void => {
     if (dropCommitted.current) return;
     dropCommitted.current = true;
     setDrag(null);
-    const nextOrder = sessionDragOrder(sessionIds, rows, activeDrag, over);
+    const nextOrder = sessionDragOrder(sessionIds, rows, activeDrag, over, false);
     if (nextOrder !== undefined) setSessionOrder(FLAT_SESSION_ORDER_KEY, nextOrder);
   };
   const now = Date.now();
@@ -1713,7 +1744,7 @@ function FlatList({
           ...(rows.length === 0 && pinnedRows.length === 0 && nativeSections.length === 0
             ? [hostScopeFiltered ? "empty:host-scope" : "empty"]
             : []),
-          ...threadView.rows(visible.rows).map((row) => `session:${row.id}`),
+          ...threadView.rows(visible.rows).map((row) => `recent:${row.id}`),
           ...(hasOverflow || list.hasMore ? ["overflow:flat"] : []),
         ]}
         ready={list.phase === "ready" && workspaceReady && drag === null && !sectionDrag.active}
@@ -1807,7 +1838,7 @@ function FlatList({
             onDragOver={
               !sectionDrag.canDropToUnsectioned && drag !== null
                 ? (event) => {
-                    const over = localReorderGapTarget(event, drag.pinned);
+                    const over = localReorderGapTarget(event, null);
                     if (over === null) return;
                     sectionDrag.clearHover();
                     if (drag.over?.id !== over.id || drag.over.half !== over.half)
@@ -1822,7 +1853,7 @@ function FlatList({
               !sectionDrag.canDropToUnsectioned && drag !== null
                 ? (event) => {
                     if (event.dataTransfer.dropEffect === "copy") return;
-                    const over = localReorderGapTarget(event, drag.pinned);
+                    const over = localReorderGapTarget(event, null);
                     if (over === null) return;
                     event.preventDefault();
                     event.stopPropagation();
@@ -1834,13 +1865,14 @@ function FlatList({
           >
             <ThreadTreeRows roots={visible.rows}>
               {(node) => {
-                const active = drag !== null && drag.pinned === node.pinned;
+                const active = drag !== null;
                 const normalizeHalf = (half: "before" | "after"): "before" | "after" =>
                   node.blank ? "after" : half;
                 const canSectionDragRow = sectionDrag.canDragRow(node);
                 return (
                   <SessionNodeItem
                     key={node.id}
+                    rowKey={`recent:${node.id}`}
                     node={node}
                     showHost={!singleRemoteHostScoped}
                     currentId={currentId}
@@ -1849,7 +1881,7 @@ function FlatList({
                     onRenameRequest={onSessionRenameRequest}
                     renderSlot={renderSlot}
                     onReveal={
-                      node.id === revealSessionId
+                      node.id === revealSessionId && !revealHandledByPinned
                         ? () => {
                             onSessionRevealed(node.id);
                           }
@@ -2785,6 +2817,17 @@ function WorkspaceBrowserContent({
     storedTitle: string;
   } | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  const [defaultHarnessTarget, setDefaultHarnessTarget] = useState<{
+    workspaceId: WorkspaceId;
+    title: string;
+  } | null>(null);
+  const defaultHarnessReturnFocusRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (defaultHarnessTarget !== null) return;
+    const returnFocusTo = defaultHarnessReturnFocusRef.current;
+    defaultHarnessReturnFocusRef.current = null;
+    if (returnFocusTo?.isConnected) returnFocusTo.focus();
+  }, [defaultHarnessTarget]);
   const [renaming, setRenaming] = useState(false);
   const [renameError, setRenameError] = useState<string | null>(null);
   const renameTrimmed = renameDraft.trim();
@@ -3300,6 +3343,10 @@ function WorkspaceBrowserContent({
                 setDeleteTarget({ workspaceId, title });
                 setDeleteError(null);
               }}
+              onDefaultHarnessRequest={(workspaceId, title, returnFocusTo) => {
+                defaultHarnessReturnFocusRef.current = returnFocusTo;
+                setDefaultHarnessTarget({ workspaceId, title });
+              }}
             />
           ))}
       </div>
@@ -3310,6 +3357,15 @@ function WorkspaceBrowserContent({
           refreshSessions={refreshSessions}
           loadMoreSessions={loadMoreSessions}
           t={t}
+        />
+      )}
+
+      {defaultHarnessTarget && (
+        <ProjectDefaultHarnessDialog
+          key={defaultHarnessTarget.workspaceId}
+          {...defaultHarnessTarget}
+          t={t}
+          onClose={() => setDefaultHarnessTarget(null)}
         />
       )}
 

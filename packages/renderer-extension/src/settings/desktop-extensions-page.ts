@@ -1,6 +1,7 @@
 import {
   type HOST_EXTENSIONS_RPC,
   type HostExtensionCatalogEntry,
+  type HostExtensionInstallation,
   type HostExtensionInstallSource,
   type HostExtensionListItem,
   type HostExtensionsCatalogResult,
@@ -14,7 +15,10 @@ import type { RendererSettingsPageDefinition, RendererSettingsPageMountContext }
 import { createDesktopExtensionPageHost } from "./desktop-extension-page-host.js";
 import type { RendererSettingsPluginPagesSource } from "./desktop-extension-settings-pages.js";
 import { renderDesktopExtensionCard } from "./desktop-extensions-card.js";
-import { createDesktopCatalogIconLoader } from "./desktop-extensions-catalog-icons.js";
+import {
+  createDesktopCatalogIconLoader,
+  createDesktopCatalogScreenshotLoader,
+} from "./desktop-extensions-catalog-icons.js";
 import { createDesktopExtensionCreateModal } from "./desktop-extensions-create-modal.js";
 import { createDesktopExtensionDetailModal } from "./desktop-extensions-detail-modal.js";
 import { createDesktopExtensionImportModal } from "./desktop-extensions-import-modal.js";
@@ -33,9 +37,11 @@ import {
   contentLocaleMessages,
   createEl,
   derivePlatformBadge,
+  describeOtherExtension,
   errorMessage,
   extensionDescription,
   extensionDisplayName,
+  findDesktopSlotConflictForExtension,
   formatMessage,
   hasCatalogUpdate,
   isToggleBlocked,
@@ -89,6 +95,9 @@ export interface RendererDesktopExtensionsClient {
   readHostExtensionCatalogIcon?(
     input: HostExtensionsRpcParams<typeof HOST_EXTENSIONS_RPC.catalogIcon>,
   ): Promise<HostExtensionsRpcResult<typeof HOST_EXTENSIONS_RPC.catalogIcon>>;
+  readHostExtensionCatalogScreenshot?(
+    input: HostExtensionsRpcParams<typeof HOST_EXTENSIONS_RPC.catalogScreenshot>,
+  ): Promise<HostExtensionsRpcResult<typeof HOST_EXTENSIONS_RPC.catalogScreenshot>>;
   installHostExtension?(
     input: HostExtensionsRpcParams<typeof HOST_EXTENSIONS_RPC.install>,
   ): Promise<HostExtensionsRpcResult<typeof HOST_EXTENSIONS_RPC.install>>;
@@ -487,6 +496,10 @@ export function createDesktopExtensionsSettingsPage(
         const client = resolveAvailableClient(getClient);
         return client?.readHostExtensionCatalogIcon?.bind(client);
       });
+      const catalogScreenshotLoader = createDesktopCatalogScreenshotLoader(() => {
+        const client = resolveAvailableClient(getClient);
+        return client?.readHostExtensionCatalogScreenshot?.bind(client);
+      });
 
       const hasPendingMutations = (): boolean =>
         pendingMutations.size > 0 || importing || recovering;
@@ -584,6 +597,7 @@ export function createDesktopExtensionsSettingsPage(
         signal: context.signal,
         messages,
         catalogIconLoader,
+        catalogScreenshotLoader,
         assetClient: {
           async readAsset(input) {
             const reader = resolveAvailableClient(getClient)?.readHostExtensionAsset;
@@ -988,6 +1002,10 @@ export function createDesktopExtensionsSettingsPage(
           downloads: catalogEntry?.downloads,
           trustTier: catalogEntry?.trustTier,
           statusState,
+          stateBadge:
+            item.state === "valid" && !item.enabled && statusState === "disabled"
+              ? { tone: "neutral", label: copy.states.disabled }
+              : undefined,
           update,
           description: extensionDescription(item, contentLocale),
           attention,
@@ -1427,6 +1445,50 @@ export function createDesktopExtensionsSettingsPage(
         }
       };
 
+      const buildInstallFeedback = (
+        result: HostExtensionInstallation & { readonly replaced: boolean },
+        isUpdate: boolean,
+        fallbackName: string,
+      ): DesktopExtensionFeedback => {
+        const displayName =
+          result.manifest.name[messages.locale] || result.manifest.name.en || fallbackName;
+        const version = result.manifest.version.replace(/^v/u, "");
+        if (isUpdate) {
+          return {
+            tone: "success",
+            text: formatMessage(copy.updatedSuccess, { name: displayName, version }),
+          };
+        }
+        const refreshedItem = listing?.extensions.find((item) => item.id === result.id);
+        if (refreshedItem && !refreshedItem.enabled) {
+          const conflictId = listing
+            ? findDesktopSlotConflictForExtension(refreshedItem, listing)
+            : undefined;
+          if (conflictId && listing) {
+            const other = describeOtherExtension(conflictId, listing.extensions, messages.locale);
+            return {
+              tone: "warning",
+              text: formatMessage(copy.installedSlotConflict, {
+                name: displayName,
+                version,
+                other,
+              }),
+            };
+          }
+          return {
+            tone: "warning",
+            text: formatMessage(copy.installedDisabled, { name: displayName, version }),
+          };
+        }
+        return {
+          tone: "success",
+          text: formatMessage(result.replaced ? copy.updatedSuccess : copy.installedSuccess, {
+            name: displayName,
+            version,
+          }),
+        };
+      };
+
       const installFromCatalog = async (
         entry: HostExtensionCatalogEntry,
         isUpdate: boolean,
@@ -1463,20 +1525,10 @@ export function createDesktopExtensionsSettingsPage(
             return;
           }
           if (disposed || context.signal.aborted) return;
-          const displayName =
-            result.manifest.name[messages.locale] || result.manifest.name.en || fallbackName;
-          const modalTargetId = detailModal.extensionId === entry.id ? entry.id : null;
-          setFeedback(
-            {
-              tone: "success",
-              text: formatMessage(
-                result.replaced || isUpdate ? copy.updatedSuccess : copy.installedSuccess,
-                { name: displayName, version: result.manifest.version },
-              ),
-            },
-            modalTargetId,
-          );
           await refreshInstalledAfterMutation();
+          if (disposed || context.signal.aborted) return;
+          const modalTargetId = detailModal.extensionId === entry.id ? entry.id : null;
+          setFeedback(buildInstallFeedback(result, isUpdate, fallbackName), modalTargetId);
         } catch (error) {
           if (disposed || context.signal.aborted) return;
           const modalTargetId = detailModal.extensionId === entry.id ? entry.id : null;
@@ -1515,16 +1567,9 @@ export function createDesktopExtensionsSettingsPage(
           searchQuery = "";
           searchInput.value = "";
           clearSearchButton.hidden = true;
-          const displayName =
-            result.manifest.name[messages.locale] || result.manifest.name.en || result.id;
-          setFeedback({
-            tone: "success",
-            text: formatMessage(result.replaced ? copy.updatedSuccess : copy.installedSuccess, {
-              name: displayName,
-              version: result.manifest.version,
-            }),
-          });
           await refreshInstalledAfterMutation();
+          if (disposed || context.signal.aborted) return;
+          setFeedback(buildInstallFeedback(result, false, result.id));
         } finally {
           importing = false;
           if (!disposed && !context.signal.aborted) {

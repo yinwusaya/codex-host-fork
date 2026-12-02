@@ -57,7 +57,7 @@ import {
   type RendererHarnessCommandControl,
 } from "./renderer-harness-command-control.js";
 import { observeRendererCompactComposer } from "./renderer-trigger-chip-style.js";
-import { isNativeModelCarrierLoadingButton } from "./renderer-native-model-loading.js";
+import { isNativeModelLoadingButton } from "./renderer-native-model-loading.js";
 import { isNativeModelRetryButton } from "./renderer-native-model-retry.js";
 
 export { CONTROL_ATTRIBUTE };
@@ -345,6 +345,14 @@ function semanticNativePermissionModeControlForComposer(composer: Element): HTML
   return candidates.length === 1 ? (candidates[0] ?? null) : null;
 }
 
+export function hasNativePermissionModeTrigger(composer: Element): boolean {
+  return (
+    composer.querySelector(
+      'button[data-composer-navigation-target="permissions"]:not([data-codexhost-permission-mode-control])',
+    ) !== null
+  );
+}
+
 function nativePermissionModeControlForComposer(composer: Element): HTMLElement | null {
   const candidate = semanticNativePermissionModeControlForComposer(composer);
   return candidate && isNativePermissionModeControlCandidate(candidate) ? candidate : null;
@@ -361,7 +369,7 @@ function nativeModelControlForComposer(composer: Element): HTMLElement | null {
       button.closest(CODEX_COMPOSER_SELECTOR) === composer &&
       (isNativeModelControlCandidate(button) ||
         isNativeModelRetryButton(button, composer) ||
-        isNativeModelCarrierLoadingButton(button)),
+        isNativeModelLoadingButton(button, composer)),
   );
   return candidates.length === 1 ? (candidates[0] ?? null) : null;
 }
@@ -839,6 +847,7 @@ export function renderComposerAgentControl(
   ownershipError = false,
   accountBalance: AccountBalanceSnapshot | null = null,
   handoffAvailable = false,
+  remoteCodexPermissions?: RendererPermissionModeControlView,
 ): boolean {
   if (control.usage === null) {
     control.usage = mountRendererUsageControl(control.composerId, locale);
@@ -907,10 +916,21 @@ export function renderComposerAgentControl(
     permissionModeView.status !== "loading" &&
     permissionModeView.status !== "unsupported" &&
     control.nativePermissionModeControlVerified;
+  const showRemoteCodexPermissions =
+    state.agent === "codex" &&
+    !switching &&
+    remoteCodexPermissions !== undefined &&
+    remoteCodexPermissions.status !== "unsupported" &&
+    !hasNativePermissionModeTrigger(control.composer);
+  if (showRemoteCodexPermissions) {
+    const anchor = trailingActionAnchor(control.sendButton);
+    const root = control.permissionModePicker.root;
+    if (root.nextElementSibling !== anchor) anchor.before(root);
+  }
   renderRendererPermissionModePicker(
     control.permissionModePicker,
-    permissionModeView,
-    permissionModeVisible,
+    showRemoteCodexPermissions ? remoteCodexPermissions : permissionModeView,
+    permissionModeVisible || showRemoteCodexPermissions,
     locale,
   );
   control.composerIndicators?.render(

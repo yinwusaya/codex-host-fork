@@ -1,9 +1,11 @@
 /** Shared presentation, capability badge, filtering, version, and safety helpers for Host extensions UI. */
 import {
+  HOST_EXTENSION_CATALOG_SCREENSHOT_PATH,
   compareExtensionVersions,
   hostExtensionCapabilities,
   hostExtensionGitHubSourceSchema,
   hostExtensionTargets,
+  resolveDesktopExtensionSlots,
   resolveLocalizedExtensionText,
   type DesktopExtensionCategory,
   type DesktopExtensionSettingField,
@@ -14,6 +16,7 @@ import {
   type HostExtensionListItem,
   type HostExtensionManifestV2,
   type HostExtensionTarget,
+  type HostExtensionsListResult,
   type JsonObject,
   type JsonValue,
 } from "@codexhost/shared-contracts";
@@ -261,32 +264,69 @@ export function resolveHostIconUrl(
   return resolveCatalogIconProxyUrl(catalogOrIconUrl);
 }
 
-export function resolveScreenshotUrls(
+export interface ExtensionScreenshotSource {
+  readonly src: string;
+  readonly fallbackSrc?: string | undefined;
+}
+
+export function resolveCatalogScreenshotProxyUrl(
+  entry: HostExtensionCatalogEntry,
+  index: number,
+  rawUrl: string,
+): string | undefined {
+  const safe = parseSafeHttpUrl(rawUrl);
+  if (!safe) return undefined;
+  try {
+    const query = new URLSearchParams({
+      id: entry.id,
+      index: String(index),
+      v: entry.version,
+    });
+    const relativePath = HOST_EXTENSION_CATALOG_SCREENSHOT_PATH.replace(/^\/+/u, "");
+    return new URL(`${relativePath}?${query.toString()}`, document.baseURI).href;
+  } catch {
+    return safe;
+  }
+}
+
+export function resolveScreenshotSources(
   item: HostExtensionListItem | undefined,
   catalogEntry: HostExtensionCatalogEntry | undefined,
-): readonly string[] {
+): readonly ExtensionScreenshotSource[] {
   const local = (item?.state === "valid" ? (item.screenshotDataUrls ?? []) : []).filter((url) =>
     SAFE_SCREENSHOT_DATA_URL.test(url),
   );
-  if (local.length > 0) return local;
+  if (local.length > 0) return local.map((src) => ({ src }));
   if (
     item?.state === "valid" &&
     item.manifest.screenshots &&
     item.manifest.screenshots.length > 0
   ) {
-    return item.manifest.screenshots.map((path) =>
-      resolveHostExtensionAssetUrl(
+    return item.manifest.screenshots.map((path) => ({
+      src: resolveHostExtensionAssetUrl(
         { id: item.id, activationId: item.activationId, digest: item.digest, path },
         document,
       ),
-    );
+    }));
   }
-  const remote: string[] = [];
-  for (const raw of catalogEntry?.screenshots ?? []) {
+  const remote: ExtensionScreenshotSource[] = [];
+  const catalogScreenshots = catalogEntry?.screenshots ?? [];
+  for (let index = 0; index < catalogScreenshots.length; index += 1) {
+    const raw = catalogScreenshots[index];
+    if (!raw || !catalogEntry) continue;
     const safe = parseSafeHttpUrl(raw);
-    if (safe) remote.push(safe);
+    if (!safe) continue;
+    const proxied = resolveCatalogScreenshotProxyUrl(catalogEntry, index, safe) ?? safe;
+    remote.push(proxied !== safe ? { src: proxied, fallbackSrc: safe } : { src: safe });
   }
   return remote;
+}
+
+export function resolveScreenshotUrls(
+  item: HostExtensionListItem | undefined,
+  catalogEntry: HostExtensionCatalogEntry | undefined,
+): readonly string[] {
+  return resolveScreenshotSources(item, catalogEntry).map((entry) => entry.src);
 }
 
 function compareCatalogEntriesByRank(
@@ -348,6 +388,24 @@ export function needsAttention(item: HostExtensionListItem): boolean {
   return (
     item.state !== "valid" || item.backendState === "failed" || Boolean(item.desktopConflictWith)
   );
+}
+
+export function findDesktopSlotConflictForExtension(
+  item: HostExtensionListItem,
+  list: HostExtensionsListResult,
+): string | undefined {
+  if (item.state !== "valid") return undefined;
+  if (item.desktopConflictWith) return item.desktopConflictWith;
+  if (!item.manifest.desktop || !item.manifest.slots?.length) return undefined;
+  return resolveDesktopExtensionSlots(
+    [...list.configuration.enabled.filter((id) => id !== item.id), item.id],
+    list.extensions
+      .filter(
+        (entry): entry is HostExtensionValidItem =>
+          entry.state === "valid" && Boolean(entry.manifest.desktop),
+      )
+      .map(({ id, manifest }) => ({ id, slots: manifest.slots ?? [] })),
+  ).conflicts.get(item.id);
 }
 
 export function categoryLabelForLocale(

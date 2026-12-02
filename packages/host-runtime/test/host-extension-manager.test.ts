@@ -281,10 +281,10 @@ it("starts once before any clients connect and shares the process and settings a
   reaped(pid);
 });
 
-it("installs and enables web-, desktop-, and page-only plugins without spawning a child", async () => {
+it("installs and auto-enables web-, desktop-, and page-only plugins without spawning a child", async () => {
   const { host } = startHost();
   const web = await connectWeb(host);
-  for (const [expectedRevision, target] of (["web", "desktop", "page"] as const).entries()) {
+  for (const target of ["web", "desktop", "page"] as const) {
     const entry = target === "desktop" ? "index.js" : "index.mjs";
     const plugin = await source(
       target,
@@ -292,7 +292,6 @@ it("installs and enables web-, desktop-, and page-only plugins without spawning 
       { [entry]: "throw new Error('Do not run frontend in the Host')" },
     );
     await web.request(RPC.install, { source: plugin });
-    await web.request(RPC.enable, { id: target, expectedRevision });
     await expect(readFile(path.join(location(target), "life.txt"))).rejects.toMatchObject({
       code: "ENOENT",
     });
@@ -305,7 +304,7 @@ it("installs and enables web-, desktop-, and page-only plugins without spawning 
     })),
   });
   expect(await web.request(RPC.snapshot, {})).toMatchObject({
-    revision: 6,
+    revision: 3,
     extensions: ["desktop", "page", "web"].map((id) => ({ id, settingsRevision: 0 })),
   });
 });
@@ -318,7 +317,6 @@ it("reaps old generations on update, rollback, disable, recover and uninstall", 
       await web.request(RPC.install, { source: await backendSource("1") }),
     );
   const first = await install();
-  await web.request(RPC.enable, { id: "sample", expectedRevision: 0 });
   const probe = async (activationId: string, version: string) => {
     const reply = await web.request<{ result: { pid: number; version: string } }>(
       RPC.backendInvoke,
@@ -403,8 +401,11 @@ it("rejects all unified RPCs on SSH-managed Hosts and restricts asset reads to v
   const asset = (path: string, expected = activationId) =>
     web.request(RPC.asset, { id, activationId: expected, digest, path });
   expect(await asset("icon.png")).toMatchObject({ mimeType: "image/png", digest });
+  expect(await asset("page.mjs")).toMatchObject({ mimeType: "text/javascript", digest });
+  await web.request(RPC.disable, { id, expectedRevision: 1 });
+  expect(await asset("icon.png")).toMatchObject({ mimeType: "image/png", digest });
   await expect(asset("page.mjs")).rejects.toMatchObject({ code: -32000 });
-  await web.request(RPC.enable, { id, expectedRevision: 0 });
+  await web.request(RPC.enable, { id, expectedRevision: 2 });
   expect(await asset("page.mjs")).toMatchObject({ mimeType: "text/javascript", digest });
   await expect(asset("worker.mjs")).rejects.toMatchObject({ code: -32000 });
   await expect(asset("../worker.mjs")).rejects.toMatchObject({ code: -32602 });
@@ -619,14 +620,22 @@ it("downloads extensions concurrently without blocking other operations, logs ca
   });
   await slowStarted.promise;
 
-  // fast-ext installs and enables immediately while slow-ext is still downloading.
+  // fast-ext installs and auto-enables immediately while slow-ext is still downloading.
   const fastReply = await handleHostExtensionRequest(manager, RPC.install, {
     source: { type: "catalog", id: "fast-ext" },
   });
   expect(fastReply).toMatchObject({ result: { id: "fast-ext", replaced: false } });
+  expect((await manager.list()).configuration.enabled).toEqual(["fast-ext"]);
+  const disabledReply = await handleHostExtensionRequest(manager, RPC.disable, {
+    id: "fast-ext",
+    expectedRevision: 1,
+  });
+  expect(disabledReply).toMatchObject({
+    result: { state: "saved", configuration: { enabled: [] } },
+  });
   const enabledReply = await handleHostExtensionRequest(manager, RPC.enable, {
     id: "fast-ext",
-    expectedRevision: 0,
+    expectedRevision: 2,
   });
   expect(enabledReply).toMatchObject({
     result: { state: "saved", configuration: { enabled: ["fast-ext"] } },
@@ -1059,4 +1068,218 @@ it("retries on restart after a network failure without marking seeded, aborts cl
   expect(recoveredChanges).toEqual([1]);
   expect(await readSeededDefaultHostExtensions(dataDir)).toEqual(["sidebar-thread-tree"]);
   expect((await recoveredManager.list()).configuration.enabled).toEqual(["sidebar-thread-tree"]);
+});
+
+it("auto-enables on first install, falls back to disabled on Desktop slot conflict or broken backend, and preserves disabled state on overwrite reinstall and update", async () => {
+  const diagnostics: string[] = [];
+  const changes: number[] = [];
+  const manager = new HostExtensionManager(
+    dataDir,
+    (revision) => changes.push(revision),
+    (message) => diagnostics.push(message),
+  );
+  cleanup.push(() => manager.close());
+
+  // 1) First install (no conflict): auto-enables and starts backend.
+  const first = await manager.install({ source: await backendSource("1") });
+  expect(first.replaced).toBe(false);
+  expect(await manager.list()).toMatchObject({
+    configuration: { enabled: ["sample"] },
+    extensions: [
+      expect.objectContaining({
+        id: "sample",
+        state: "valid",
+        enabled: true,
+        backendState: "running",
+      }),
+    ],
+  });
+  expect(await manager.snapshot()).toMatchObject({
+    extensions: [expect.objectContaining({ id: "sample", activationId: first.activationId })],
+  });
+  const pid1 = (
+    (await manager.invoke({
+      id: "sample",
+      activationId: first.activationId,
+      method: "probe",
+    })) as { pid: number }
+  ).pid;
+
+  // 2) First install hitting Desktop slot conflict: installed but disabled, without preempting existing extension.
+  const conflictingSource = await source(
+    "slot-rival",
+    {
+      desktop: { apiVersion: 1, script: "desktop.js" },
+      slots: ["sidebar.thread-badge"],
+    },
+    { "desktop.js": "define({ activate() {} });" },
+  );
+  const rival = await manager.install({ source: conflictingSource });
+  expect(rival.replaced).toBe(false);
+  expect(diagnostics).toContainEqual(
+    expect.stringContaining(
+      "slot-rival was installed without enabling due to Desktop slot conflict with sample",
+    ),
+  );
+  expect(await manager.list()).toMatchObject({
+    configuration: { enabled: ["sample"] },
+    extensions: expect.arrayContaining([
+      expect.objectContaining({ id: "sample", enabled: true }),
+      expect.objectContaining({ id: "slot-rival", enabled: false }),
+    ]),
+  });
+
+  // 3) First install with broken backend: rolls back enabled.json and stops residual instance.
+  const brokenSource = await source(
+    "broken-worker",
+    {
+      version: "1",
+      backend: { apiVersion: 1, entry: "worker.mjs" },
+    },
+    { "worker.mjs": backend("1", true) },
+  );
+  const brokenInstalled = await manager.install({ source: brokenSource });
+  expect(brokenInstalled.replaced).toBe(false);
+  expect(diagnostics).toContainEqual(
+    expect.stringContaining(
+      "broken-worker backend failed to start after install; reverting to disabled",
+    ),
+  );
+  const listAfterBroken = await manager.list();
+  expect(listAfterBroken.configuration.enabled).toEqual(["sample"]);
+  expect(listAfterBroken.extensions).toContainEqual(
+    expect.objectContaining({
+      id: "broken-worker",
+      state: "valid",
+      enabled: false,
+      backendState: "inactive",
+    }),
+  );
+  expect(
+    JSON.parse(await readFile(path.join(dataDir, "host-extensions", "enabled.json"), "utf8")),
+  ).toMatchObject({ enabled: ["sample"] });
+
+  // 4) Update while enabled: preserves enabled state and restarts backend on new generation.
+  const updatedEnabled = await manager.update({
+    id: "sample",
+    expectedDigest: first.digest,
+    expectedActivationId: first.activationId,
+    source: await backendSource("2"),
+  });
+  expect(updatedEnabled.replaced).toBe(true);
+  reaped(pid1);
+  const pid2 = (
+    (await manager.invoke({
+      id: "sample",
+      activationId: updatedEnabled.activationId,
+      method: "probe",
+    })) as { pid: number; version: string }
+  ).pid;
+  expect(pid2).not.toBe(pid1);
+
+  // 5) Update while disabled: preserves the disabled state without starting the backend.
+  const currentRevision = (await manager.list()).configuration.revision;
+  expect(
+    await manager.select({ action: "disable", id: "sample", expectedRevision: currentRevision }),
+  ).toMatchObject({ state: "saved", configuration: { enabled: [] } });
+  reaped(pid2);
+
+  const updatedDisabled = await manager.update({
+    id: "sample",
+    expectedDigest: updatedEnabled.digest,
+    expectedActivationId: updatedEnabled.activationId,
+    source: await backendSource("3"),
+  });
+  expect(updatedDisabled.replaced).toBe(true);
+  expect(await manager.list()).toMatchObject({
+    configuration: { enabled: [] },
+    extensions: expect.arrayContaining([
+      expect.objectContaining({
+        id: "sample",
+        enabled: false,
+        backendState: "inactive",
+        manifest: expect.objectContaining({ version: "3" }),
+      }),
+    ]),
+  });
+  expect(changes.length).toBeGreaterThanOrEqual(5);
+});
+
+it("serves catalog screenshots by registered id and index, caches hits, and rejects unknown or out-of-range requests", async () => {
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]);
+  const shotUrl = `https://github.com/owner/preview-ext/releases/download/v1.0.0/shot-${Date.now()}.png`;
+  const catalogPayload = {
+    schemaVersion: 2,
+    generatedAt: new Date().toISOString(),
+    extensions: [
+      {
+        id: "preview-ext",
+        format: "codexhost",
+        version: "1.0.0",
+        name: { en: "Preview Ext", "zh-CN": "预览插件" },
+        description: { en: "Preview test", "zh-CN": "预览测试" },
+        author: "codexhost",
+        repository: "https://github.com/owner/preview-ext",
+        targets: ["desktop", "web"],
+        apis: { page: 1 },
+        downloadUrl:
+          "https://github.com/owner/preview-ext/releases/download/v1.0.0/preview-ext.zip",
+        sha256: "a".repeat(64),
+        screenshots: [shotUrl],
+      },
+    ],
+  };
+
+  let shotFetches = 0;
+  vi.stubEnv("CODEXHOST_DESKTOP_EXTENSIONS_STATS_URL", "off");
+  vi.stubGlobal("fetch", async (input: string | URL) => {
+    const href = String(input);
+    if (href === HOST_EXTENSION_CATALOG_URL || href === HOST_EXTENSION_CATALOG_MIRROR_URL) {
+      return new Response(JSON.stringify(catalogPayload), {
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (href === shotUrl) {
+      shotFetches += 1;
+      return new Response(Uint8Array.from(png), { headers: { "content-type": "image/png" } });
+    }
+    throw new Error(`Unexpected fetch: ${href}`);
+  });
+
+  const manager = new HostExtensionManager(dataDir, () => undefined);
+  cleanup.push(() => manager.close());
+
+  await manager.catalog({ forceRefresh: true });
+  const first = await handleHostExtensionRequest(manager, RPC.catalogScreenshot, {
+    id: "preview-ext",
+    index: 0,
+  });
+  expect(first).toEqual({
+    result: { mimeType: "image/png", base64: png.toString("base64") },
+  });
+  const second = await handleHostExtensionRequest(manager, RPC.catalogScreenshot, {
+    id: "preview-ext",
+    index: 0,
+  });
+  expect(second).toEqual(first);
+  expect(shotFetches).toBe(1);
+
+  const outOfRange = await handleHostExtensionRequest(manager, RPC.catalogScreenshot, {
+    id: "preview-ext",
+    index: 1,
+  });
+  expect(outOfRange).toMatchObject({ error: { code: -32000 } });
+
+  const unknownExt = await handleHostExtensionRequest(manager, RPC.catalogScreenshot, {
+    id: "nonexistent-ext",
+    index: 0,
+  });
+  expect(unknownExt).toMatchObject({ error: { code: -32000 } });
+
+  const rejectedExtraUrl = await handleHostExtensionRequest(manager, RPC.catalogScreenshot, {
+    id: "preview-ext",
+    index: 0,
+    url: "https://evil.example/ssrf.png",
+  });
+  expect(rejectedExtraUrl).toMatchObject({ error: { code: -32602 } });
 });

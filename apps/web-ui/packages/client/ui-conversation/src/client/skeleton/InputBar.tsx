@@ -142,6 +142,7 @@ export const InputBar = memo(function InputBar({
     "plan",
     (plan) => plan !== undefined && (plan.pending ? !plan.active : plan.active),
   );
+  const codexPlanMode = useProjection("codexPlanMode");
   // Absent (undefined: no frame yet) and cleared (null) both mean no goal.
   const hasGoal = useProjection("goal", (goal) => goal != null);
   // Session-maybe: the machine faces are absent together while no session is
@@ -663,7 +664,7 @@ export const InputBar = memo(function InputBar({
           // (the gate never consults plan mode), so the actionable hint wins.
           canSteerQueue
           ? t("placeholder.steerQueue")
-          : planActive
+          : (codexPlanMode ?? planActive)
             ? t("placeholder.plan")
             : t("placeholder.default"));
 

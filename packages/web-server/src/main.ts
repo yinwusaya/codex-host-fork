@@ -37,7 +37,7 @@ import { serveWorkspaceVideo } from "./workspace-video.ts";
 import { createBrowserWebSocketServer } from "./browser-websocket.ts";
 import { createWebServer } from "./http-server.ts";
 import { compressResponse } from "./compression.ts";
-import { IMMUTABLE_CACHE, sendAsset as send } from "./static-response.ts";
+import { IMMUTABLE_CACHE, sendAsset as send, sendShellIndex } from "./static-response.ts";
 
 import { registerAccessTokenRpc } from "./access-token-rpc.ts";
 import {
@@ -305,6 +305,7 @@ const displaySettings: WebHarnessDisplaySettings = new WebHarnessDisplaySettings
 const preferences: WebHarnessPreferences = new WebHarnessPreferences(chHost, events);
 const images = new WebImages(data);
 const files = new WebFiles(data, images);
+const sharedWorkspaceSearchCache = new WorkspaceFileSearchCache();
 const sessions = new ChSessions(
   chHost,
   workspaces,
@@ -315,6 +316,7 @@ const sessions = new ChSessions(
   preferences,
   enabledHarnesses,
   (path, action) => openWorkspaceFile(launcher, path, action),
+  sharedWorkspaceSearchCache,
 );
 // The right Sidebar's DSH backend runs in this process; a failure disables the
 // panel without taking Web down.
@@ -373,11 +375,15 @@ const assetOptions: WebAssetOptions =
         globals: { ...CLIENT_GLOBALS, __CODEXHOST_DEV_WEB_UI__: devWebUi !== undefined },
         title: "CodexHost",
       };
-const builtInAssets = new WebAssets(assetOptions);
-const recoveryAssets = new WebAssets({
-  ...assetOptions,
-  plugins: CLIENT_PLUGINS.filter((id) => id !== HMR_CLIENT_PLUGIN),
-});
+let builtInAssets: WebAssets | undefined = values["safe-mode"]
+  ? undefined
+  : new WebAssets(assetOptions);
+let cachedRecoveryAssets: WebAssets | undefined;
+const getRecoveryAssets = (): WebAssets =>
+  (cachedRecoveryAssets ??= new WebAssets({
+    ...assetOptions,
+    plugins: CLIENT_PLUGINS.filter((id) => id !== HMR_CLIENT_PLUGIN),
+  }));
 const extensions = new WebUiExtensions(data, {
   safeMode: values["safe-mode"],
   validate: (externalPlugins) => {
@@ -389,7 +395,7 @@ const extensions = new WebUiExtensions(data, {
   },
 });
 await extensions.cleanup();
-let assets = values["safe-mode"] ? recoveryAssets : builtInAssets;
+let assets = values["safe-mode"] ? getRecoveryAssets() : builtInAssets!;
 let pluginRuntime: WebPluginRuntime | undefined;
 let listeningPort = Number(values.port);
 if (!values["safe-mode"]) {
@@ -397,7 +403,7 @@ if (!values["safe-mode"]) {
     if (dsh === undefined) throw new Error("The DSH Web backend is unavailable");
     pluginRuntime = await dsh.loadPlugins({
       packages: [],
-      builtins: builtInAssets.clientSources(),
+      builtins: builtInAssets!.clientSources(),
       address: () => ({ host: values.host as string, port: listeningPort }),
       reserved: [
         ...["/api", "/plugins", "/assets", "/harness-icons"].map((path) => ({
@@ -422,8 +428,12 @@ if (!values["safe-mode"]) {
       ],
     });
     assets = new WebAssets({ ...assetOptions, clients: pluginRuntime.clients });
+    builtInAssets = undefined;
     // Validate saved packages before executing their entries, as on explicit enable.
-    new WebAssets({ ...assetOptions, externalPlugins: extensions.plugins() });
+    const savedExternalPlugins = extensions.plugins();
+    if (savedExternalPlugins.length > 0) {
+      new WebAssets({ ...assetOptions, externalPlugins: savedExternalPlugins });
+    }
     await extensions.restore();
   } catch (error) {
     // A saved selection may be invalid while the empty runtime and its transport
@@ -550,7 +560,6 @@ peerManager.onPeerRemoved = (hostId) => {
 };
 remoteSessions.install(rpc, streams);
 const remoteWorkspaceFiles = new RemotePeerWorkspaceFiles(remoteSessions);
-const peerWorkspaceSearchCache = new WorkspaceFileSearchCache();
 sessions.setRemoteFileSearch((sessionId, query, signal) =>
   remoteWorkspaceFiles.searchFiles(sessionId, query, signal),
 );
@@ -836,7 +845,7 @@ const server = createWebServer((request, response) => {
           resolveWorkspaceRoot: (threadId, signal) =>
             sessions.ensureLocalWorkspaceRoot(threadId, signal),
           ...(dsh ? { dsh } : {}),
-          searchCache: peerWorkspaceSearchCache,
+          searchCache: sharedWorkspaceSearchCache,
         });
         return;
       }
@@ -993,24 +1002,15 @@ const server = createWebServer((request, response) => {
       return;
     }
     if (pathname === "/" || pathname === "/index.html") {
-      const builtInOnly = new URL(url, "http://localhost").searchParams.get("extensions") === "off";
-      const source = (builtInOnly ? recoveryAssets : assets).index();
-      const index =
-        !builtInOnly && pluginRuntime !== undefined
-          ? { ...source, body: Buffer.from(pluginRuntime.renderIndex(source.body.toString())) }
-          : source;
-      await send(
-        request,
-        response,
-        auth === undefined
-          ? index
-          : {
-              ...index,
-              body: Buffer.from(
-                String(index.body).replace("<head>", `<head>${SWITCH_TOKEN_SCRIPT}`),
-              ),
-            },
-      );
+      await sendShellIndex(request, response, {
+        url,
+        assets,
+        recoveryAssets: { index: () => getRecoveryAssets().index() },
+        ...(pluginRuntime === undefined
+          ? {}
+          : { renderIndex: (html) => pluginRuntime.renderIndex(html) }),
+        ...(auth === undefined ? {} : { headScript: SWITCH_TOKEN_SCRIPT }),
+      });
       return;
     }
     if (pathname === "/plugins/events" && pluginRuntime !== undefined) {
@@ -1025,7 +1025,7 @@ const server = createWebServer((request, response) => {
       await send(
         request,
         response,
-        assets.plugin(url) ?? recoveryAssets.plugin(url),
+        assets.plugin(url) ?? cachedRecoveryAssets?.plugin(url),
         url.includes("rev=") ? IMMUTABLE_CACHE : undefined,
       );
       return;
@@ -1078,7 +1078,9 @@ const server = createWebServer((request, response) => {
       response,
       assets.dist(pathname),
       pathname.startsWith("/assets/") ? IMMUTABLE_CACHE : undefined,
-      pathname === "/codexhost-settings.js",
+      pathname === "/sw.js" ||
+        pathname === "/manifest.webmanifest" ||
+        pathname === "/codexhost-settings.js",
     );
   })().catch((error: unknown) => {
     console.error("[http] request failed", error);
@@ -1218,7 +1220,7 @@ function shutdown(exitCode = 0): Promise<void> {
       await extensions.cleanup(true);
       pushNotifications?.close();
       await sessions.close();
-      peerWorkspaceSearchCache.close();
+      sharedWorkspaceSearchCache.close();
       remoteSessions.close();
       await preferences?.close();
       displaySettings.close();

@@ -51,6 +51,7 @@ import {
   refreshSendButton,
   editorForElement,
   eventElement,
+  hasNativePermissionModeTrigger,
   isComposerInputIntent,
   isComposerSubmissionKey,
   mountComposerAgentControl,
@@ -108,6 +109,7 @@ import { RendererMethodUnavailableError } from "./renderer-request-sender.js";
 import { thinkingOptionsForModel } from "./renderer-model-picker.js";
 import { readClaudePermissionModePreference } from "./renderer-permission-mode-preference.js";
 import { isPermissionModeControlReady } from "./renderer-permission-mode-picker.js";
+import { createRemoteCodexPermissions } from "./renderer-remote-codex-permissions.js";
 import {
   readNewThreadAgentPreference,
   rendererNewThreadPreferenceStorage,
@@ -673,6 +675,8 @@ interface MountedComposer {
   modelTarget: readonly unknown[] | null;
   modelView: ExternalModelControlView;
   permissionModeView: ExternalPermissionModeControlView;
+  remoteCodexPermissions: ReturnType<typeof createRemoteCodexPermissions>;
+  renderedRemoteCodexPermissions: ExternalPermissionModeControlView | undefined;
   ownershipStatus: ComposerOwnershipStatus;
   threadConfiguration: HarnessModelSelectionState | undefined;
   /** Catalog from the live Session. It can name a Model the Adapter inspection does not list. */
@@ -1273,6 +1277,7 @@ export function installRendererBindingProbe(
       controller.isCurrentModelRequest(mounted.composer, catalogRequest.generation);
     const handoffAvailable = composerHandoffAvailable(mounted.composer);
     mounted.handoffAvailable = handoffAvailable;
+    mounted.renderedRemoteCodexPermissions = mounted.remoteCodexPermissions.view();
     const externalSubmissionReady = renderComposerAgentControl(
       mounted.control,
       controller.get(mounted.composer),
@@ -1288,6 +1293,7 @@ export function installRendererBindingProbe(
       mounted.ownershipStatus === "error",
       mounted.accountBalance,
       handoffAvailable,
+      mounted.renderedRemoteCodexPermissions,
     );
     const nativeTargetResolved =
       mounted.modelTarget?.[0] === "default" || mounted.modelTarget?.[0] === "conversation";
@@ -2495,10 +2501,18 @@ export function installRendererBindingProbe(
     mounted: MountedComposer,
     permissionModeId: string,
   ): Promise<void> => {
+    const current = controller.get(mounted.composer);
+    if (current.agent === "codex") {
+      if (
+        threadIdFromComposerModelTarget(findComposerModelTarget(mounted.composer)) !==
+        threadIdFromComposerModelTarget(mounted.modelTarget)
+      )
+        return;
+      await mounted.remoteCodexPermissions.select(permissionModeId);
+      return;
+    }
     if (isHarnessDirectoryUnsupported(mounted.hostId)) return;
     controller.clearPendingSubmission(mounted.composer);
-    const current = controller.get(mounted.composer);
-    if (current.agent === "codex") return;
     const agent = current.agent;
     const catalog = mounted.permissionModeView.catalog;
     const selectedPermissionModeId = catalog?.modes.find(({ id }) => id === permissionModeId)?.id;
@@ -3567,6 +3581,29 @@ export function installRendererBindingProbe(
       modelTarget,
       modelView: inherited?.modelView ?? { status: "idle" },
       permissionModeView: inherited?.permissionModeView ?? { status: "idle" },
+      remoteCodexPermissions: createRemoteCodexPermissions(
+        () => {
+          if (!isMountedComposer(composer) || mountedByComposer.get(composer) !== mounted)
+            return null;
+          const hostId = activeModelHostId(composer);
+          const threadId = threadIdFromComposerModelTarget(mounted.modelTarget);
+          if (
+            !hostId ||
+            hostId === "local" ||
+            hostId !== mounted.hostId ||
+            !threadId ||
+            mounted.ownershipStatus !== "ready" ||
+            controller.isSwitching(composer) ||
+            controller.get(composer).agent !== "codex" ||
+            hasNativePermissionModeTrigger(composer)
+          )
+            return null;
+          const client = modelClientForHost(hostId);
+          return client ? { hostId, threadId, client } : null;
+        },
+        () => renderMounted(mounted),
+      ),
+      renderedRemoteCodexPermissions: undefined,
       ownershipStatus: threadIdFromComposerModelTarget(modelTarget)
         ? inherited
           ? "ready"
@@ -3699,7 +3736,13 @@ export function installRendererBindingProbe(
       const hideCodexControls = controller.isSwitching(composer) || state.agent !== "codex";
       reconcileComposerNativeControls(mounted.control, hideCodexControls, hideCodexControls);
       showCodexUsageGateStatus(mounted, mounted.codexUsageGate.refresh());
-      if (composerHandoffAvailable(composer) !== mounted.handoffAvailable) {
+      if (
+        composerHandoffAvailable(composer) !== mounted.handoffAvailable ||
+        mounted.remoteCodexPermissions.view() !== mounted.renderedRemoteCodexPermissions ||
+        (mounted.renderedRemoteCodexPermissions !== undefined &&
+          mounted.renderedRemoteCodexPermissions.status !== "unsupported" &&
+          !mounted.control.permissionModePicker.root.isConnected)
+      ) {
         renderMounted(mounted);
       }
     }
