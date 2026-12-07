@@ -137,6 +137,7 @@ const LIST_IGNORED_PROJECTION_KEYS: ReadonlySet<string> = new Set([
   "permissions",
   "nativePermissions",
   "modelSelection",
+  "draftSelectionExplicit",
   "attachmentInput",
   "imageLimits",
   "sentMessageEdit",
@@ -718,11 +719,13 @@ export class SessionManager {
       cwd?: string;
       sessionId?: SessionId;
       matchProjectDefault?: boolean;
+      roleSlug?: string;
     } = {},
   ): Promise<RemoteResult<{ sessionId: SessionId }>> {
     const shared = {
       ...(opts.sessionId === undefined ? {} : { sessionId: opts.sessionId }),
       ...(opts.matchProjectDefault ? { matchProjectDefault: true } : {}),
+      ...(opts.roleSlug === undefined ? {} : { roleSlug: opts.roleSlug }),
     };
     const payload =
       opts.workspaceId !== undefined
@@ -1097,6 +1100,7 @@ export class SessionManager {
         prev !== undefined &&
         prev.updatedAt === entry.updatedAt &&
         prev.running === entry.running &&
+        prev.agentAvailable === entry.agentAvailable &&
         prev.blank === entry.blank &&
         prev.parentSessionId === entry.parentSessionId &&
         prev.cwd === entry.cwd &&

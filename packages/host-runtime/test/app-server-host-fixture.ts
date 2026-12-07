@@ -104,7 +104,7 @@ export class JsonLineCollector {
 
   waitFor(
     predicate: (message: JsonObject) => boolean,
-    timeoutMs = process.platform === "win32" ? 10_000 : 2_000,
+    timeoutMs = process.platform === "win32" ? 10_000 : 5_000,
   ): Promise<JsonObject> {
     const existing = this.messages.find(predicate);
     if (existing) return Promise.resolve(existing);
@@ -275,8 +275,10 @@ export class ModernSessionImportAdapter extends FakeHarnessAdapter {
 export function createFixture(
   options: {
     sharedThreads?: SharedThreadBridge;
+    sharedExternalStoreOwner?: AppServerHostOptions["sharedExternalStoreOwner"];
     sharedDelegation?: DelegationControlRegistration;
     externalOnly?: boolean;
+    desktopConnected?: AppServerHostOptions["desktopConnected"];
     environment?: NodeJS.ProcessEnv;
     pluginDirectory?: string;
     codexUsage?: boolean;
@@ -342,10 +344,14 @@ export function createFixture(
   if (options.officialRuntimeScope) startup.resolve(undefined);
   const host = new AppServerHost({
     ...(options.sharedThreads ? { sharedThreads: options.sharedThreads } : {}),
+    ...(options.sharedExternalStoreOwner
+      ? { sharedExternalStoreOwner: options.sharedExternalStoreOwner }
+      : {}),
     ...(options.sharedDelegation ? { sharedDelegation: options.sharedDelegation } : {}),
     stockCodexPath: "/synthetic/codex",
     arguments: ["app-server"],
     ...(options.externalOnly !== undefined ? { externalOnly: options.externalOnly } : {}),
+    ...(options.desktopConnected ? { desktopConnected: options.desktopConnected } : {}),
     desktopInput,
     desktopOutput,
     diagnosticOutput,

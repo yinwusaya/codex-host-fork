@@ -7,6 +7,7 @@ import {
   sameHarnessModelRef,
   harnessInspectionSchema,
   threadInspectionSchema,
+  type HarnessConfigurationState,
   type HarnessInspection,
   type HarnessModelRef,
   type ThreadInspection,
@@ -26,6 +27,12 @@ const remoteHarnessDescriptorSchema = z
 
 export interface RemoteControlsSnapshot {
   nativeSettings?: unknown;
+  snapshotConfiguration?:
+    | Pick<
+        HarnessConfigurationState,
+        "effectiveModel" | "effectiveThinkingOptionId" | "effectivePermissionModeId"
+      >
+    | undefined;
   configuration?: unknown;
   inspection?: unknown;
   harness?: unknown;
@@ -39,7 +46,7 @@ export interface RemoteControls {
   harness?: z.infer<typeof remoteHarnessDescriptorSchema>;
 }
 
-export type ExternalThreadInspection = Extract<ThreadInspection, { owner: "external" }>;
+type ExternalThreadInspection = Extract<ThreadInspection, { owner: "external" }>;
 export type RemoteConfigurationSetting =
   | { modelId: HarnessModelRef["id"]; serviceTier?: HarnessModelRef["serviceTier"] }
   | { thinkingOptionId: string }
@@ -49,7 +56,14 @@ export interface RemoteControlsEntry {
   epoch?: string;
   controls?: RemoteControls;
   peerHarnessIdentity?: { id: string; name: string };
-  row: { modelProvider: string };
+  identity: { hostId: string };
+  online: boolean;
+  archived?: boolean;
+  row: Pick<ChThreadView["thread"], "modelProvider" | "parentThreadId" | "canAcceptDirectInput">;
+}
+
+export function isEditableThread(entry: RemoteControlsEntry): boolean {
+  return !entry.archived && !entry.row.parentThreadId && entry.row.canAcceptDirectInput !== false;
 }
 
 export function parseRemoteControls(snapshot: RemoteControlsSnapshot): RemoteControls {
@@ -84,6 +98,19 @@ export function parseRemoteControls(snapshot: RemoteControlsSnapshot): RemoteCon
     } catch {
       /* Invalid optional native metadata must not block history. */
     }
+  }
+  if (controls.configuration?.owner === "codex" && snapshot.snapshotConfiguration) {
+    // Native Thread inspection confirms ownership; the Peer snapshot confirms settings.
+    const { effectiveModel, effectiveThinkingOptionId, effectivePermissionModeId } =
+      snapshot.snapshotConfiguration;
+    if (effectiveModel !== undefined) {
+      controls.configuration.effectiveModel = effectiveModel;
+      delete controls.nativeModelWithoutTier;
+    }
+    if (effectiveThinkingOptionId !== undefined)
+      controls.configuration.effectiveThinkingOptionId = effectiveThinkingOptionId;
+    if (effectivePermissionModeId !== undefined)
+      controls.configuration.effectivePermissionModeId = effectivePermissionModeId;
   }
   const inspection = harnessInspectionSchema.safeParse(snapshot.inspection);
   if (inspection.success) controls.inspection = inspection.data;
@@ -132,8 +159,26 @@ export function mergeRemoteControls(
   const nextHarness =
     external && next.harness?.id === external.harnessId ? next.harness : undefined;
   const merged: RemoteControls = { configuration };
+  if (configuration.owner === "codex" && previousConfiguration?.owner === "codex") {
+    const {
+      effectiveModel: model,
+      effectiveThinkingOptionId: thinking,
+      effectivePermissionModeId: permission,
+      ...owner
+    } = configuration;
+    const effectiveModel = model ?? previousConfiguration.effectiveModel;
+    const effectiveThinkingOptionId = thinking ?? previousConfiguration.effectiveThinkingOptionId;
+    const effectivePermissionModeId = permission ?? previousConfiguration.effectivePermissionModeId;
+    merged.configuration = {
+      ...owner,
+      ...(effectiveModel !== undefined ? { effectiveModel } : {}),
+      ...(effectiveThinkingOptionId !== undefined ? { effectiveThinkingOptionId } : {}),
+      ...(effectivePermissionModeId !== undefined ? { effectivePermissionModeId } : {}),
+    };
+  }
   const nativeModelWithoutTier =
-    nextConfiguration === undefined
+    nextConfiguration === undefined ||
+    (nextConfiguration.owner === "codex" && nextConfiguration.effectiveModel === undefined)
       ? previous.nativeModelWithoutTier
       : configuration === nextConfiguration
         ? next.nativeModelWithoutTier
@@ -179,11 +224,20 @@ export function viewHarnessId(entry: RemoteControlsEntry): string {
 function remotePermissionView(entry: RemoteControlsEntry) {
   const configuration = entry.controls?.configuration;
   const inspection = entry.controls?.inspection;
-  if (!configuration || !inspection) return null;
+  if (
+    !entry.online ||
+    !isEditableThread(entry) ||
+    !configuration ||
+    inspection?.status !== "ready" ||
+    !inspection.permissionModes?.modes.length ||
+    (configuration.owner === "codex" && !configuration.effectivePermissionModeId)
+  )
+    return null;
   const native = nativePermissionView(
     configuration.owner === "codex" ? "codex" : configuration.harnessId,
     inspection as Inspection,
     true,
+    inspection.capabilities.configuration,
   );
   if (configuration.owner === "codex" && native.catalog) {
     native.catalog = {
@@ -194,6 +248,11 @@ function remotePermissionView(entry: RemoteControlsEntry) {
     };
   }
   return native;
+}
+
+export function selectableRemotePermissionModes(entry: RemoteControlsEntry) {
+  const view = remotePermissionView(entry);
+  return view?.selectable && !view.locked ? view.catalog?.modes : undefined;
 }
 
 export function applyRemoteControls(entry: RemoteControlsEntry, view: ChThreadView): void {
@@ -323,10 +382,9 @@ export async function executeRemoteCommand(
   if (typeof request.line !== "string") return undefined;
   const match = /^\/permission\s+(.+)$/u.exec(request.line);
   if (!match) return undefined;
-  const permissionView = remotePermissionView(entry);
   const modeId = match[1]?.trim() ?? "";
-  const mode = permissionView?.catalog?.modes.find((value) => value.id === modeId);
-  if (!permissionView?.selectable || permissionView.locked || !mode)
+  const mode = selectableRemotePermissionModes(entry)?.find((value) => value.id === modeId);
+  if (!mode)
     throw new RpcError(
       "session/permission-unavailable",
       "Mode is not selectable for this remote Harness Thread.",

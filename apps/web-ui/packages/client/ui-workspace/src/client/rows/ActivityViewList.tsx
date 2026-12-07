@@ -6,7 +6,7 @@ import clsx from "clsx";
 import type { ComponentProps } from "react";
 import type { PropsRenderSlots } from "@deepseek-ai/dsh-client-ui-slots";
 import type { SessionId } from "@deepseek-ai/dsh-session/types";
-import type { WorkspaceBrowserProps } from "../contract/slots.ts";
+import type { SessionOpenOptions, WorkspaceBrowserProps } from "../contract/slots.ts";
 import type { ActivityViewProjection } from "../activity-view.ts";
 import type { SessionNode } from "../tree.ts";
 import { AnimatedRows } from "./AnimatedRows.tsx";
@@ -49,6 +49,7 @@ export interface ActivityViewListProps
       | "sidebar.workspaces.session.menu.item"
       | "sidebar.workspaces.session.row.action"
       | "sidebar.session.row.identity"
+      | "sidebar.session.row.titlePrefix"
       | "sidebar.session.row.leading"
       | "sidebar.session.row.hover"
     >,
@@ -58,7 +59,7 @@ export interface ActivityViewListProps
   ready: boolean;
   animationResetKey: string;
   singleRemoteHostScoped?: boolean;
-  onOpen: (id: SessionNode["id"]) => void;
+  onOpen: (id: SessionNode["id"], options?: SessionOpenOptions) => void;
   onSessionRenameRequest: (id: SessionNode["id"], currentTitle: string) => void;
   onMarkAllRead: (sessionIds: readonly SessionId[]) => void;
   onExit: () => void;

@@ -107,7 +107,9 @@ export function RowActionToast({
     <Toast
       key={`toast-${String(toast.seq)}`}
       text={plainNoticeText(toast, t)}
-      icon={<IconWarningOutlineRegular />}
+      {...(toast.kind === "workingDirectoryCopied"
+        ? { tone: "success" as const }
+        : { icon: <IconWarningOutlineRegular /> })}
       onDone={dismissToast}
     />
   );
@@ -140,12 +142,27 @@ function plainNoticeText(
       return t("toast.sessionLinkCopied");
     case "sessionLinkCopyFailed":
       return t("toast.sessionLinkCopyFailed");
+    case "workingDirectoryCopied":
+      return t("toast.workingDirectoryCopied");
+    case "workingDirectoryCopyFailed":
+      return t("toast.workingDirectoryCopyFailed");
     case "sectionSyncPending":
       return t("toast.sectionSyncPending");
     case "sectionMoveUnknown":
       return t("section.outcomeUnknown");
     case "sectionMoveFailed":
       return t("toast.sectionMoveFailed", { message: toast.message });
+    case "projectMoveFailed":
+      switch (toast.stage) {
+        case "unavailable":
+          return t("project.unavailable");
+        case "section":
+          return t("toast.projectMoveIncomplete", { message: toast.message });
+        case "unknown":
+          return t("toast.projectMoveUnknown");
+        default:
+          return t("toast.projectMoveFailed", { message: toast.message });
+      }
     case "recentVisitsStorageFailed":
       return t("recent.cache.error");
     /* v8 ignore next 2 -- closed-union backstop; only reached if a notice kind is forged */

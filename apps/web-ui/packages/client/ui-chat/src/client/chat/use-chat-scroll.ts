@@ -1,5 +1,12 @@
 /** Composes viewport operations, reading policy, and history navigation for Chat. */
-import { useCallback, useLayoutEffect, useMemo, useRef, type RefObject } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  type MutableRefObject,
+  type RefObject,
+} from "react";
 import type { DraftResponseAnnotation } from "@deepseek-ai/dsh-client-ui-conversation/client";
 import type { ChatSnapshot } from "../contract/snapshot.ts";
 import type { ChatViewSlotProps } from "../contract/slots.ts";
@@ -8,7 +15,11 @@ import {
   type ChatNavigation,
   type ChatNavigationInput,
 } from "./use-chat-navigation.ts";
-import { useChatReading, type ChatReadingState } from "./use-chat-reading.ts";
+import {
+  useChatReading,
+  type BoundedRestoreMode,
+  type ChatReadingState,
+} from "./use-chat-reading.ts";
 import { useChatViewport } from "./use-chat-viewport.ts";
 
 /** Committed content and Session operations used to reconcile scroll ownership. */
@@ -17,6 +28,13 @@ export interface ChatScrollInput extends ChatNavigationInput {
   /** Cached or confirmed content can initialize the reading viewport. */
   readonly displayReady: boolean;
   readonly order: readonly string[];
+  readonly renderedCount?: number | undefined;
+  readonly tailStartIndex?: number | undefined;
+  readonly tailEndIndex?: number | null | undefined;
+  readonly tailHydrating?: boolean | undefined;
+  readonly onFlushTailHydration?: (() => void) | undefined;
+  readonly beforeTailPrependRef?: MutableRefObject<(() => void) | undefined> | undefined;
+  readonly hydrationPriorityRef?: MutableRefObject<BoundedRestoreMode> | undefined;
   readonly lastKey: string | null;
   readonly lastIsUser: boolean;
   readonly steeringId: string | null;
@@ -30,13 +48,9 @@ interface ChatScrollState extends ChatReadingState {
   readonly columnRef: RefObject<HTMLDivElement>;
   readonly busyTurn: number | null;
   readonly navigateToTurn: ChatNavigation["navigateToTurn"];
-  readonly revealResponseAnnotation: (annotation: DraftResponseAnnotation) => void;
+  readonly revealResponseAnnotation: (annotation: DraftResponseAnnotation) => boolean;
   readonly loadEarlier: ChatNavigation["loadEarlier"];
   readonly returnToBottom: () => void;
-  /** Re-align to the tail floor when a layout transition clamps `scrollTop` during tail-follow. */
-  readonly reconcileTail: () => void;
-  /** Shift scroll attribution baseline after programmatic virtualization scroll compensation. */
-  readonly adjustBaseline: (delta: number) => void;
 }
 
 /**
@@ -50,6 +64,13 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     displayReady,
     historyReady,
     order,
+    renderedCount,
+    tailStartIndex,
+    tailEndIndex = null,
+    tailHydrating = false,
+    onFlushTailHydration,
+    beforeTailPrependRef,
+    hydrationPriorityRef,
     firstSeq,
     lastKey,
     lastIsUser,
@@ -65,7 +86,16 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     loadThrough,
   } = input;
   const { viewport, listRef, columnRef } = useChatViewport();
-  const { reading, state } = useChatReading(viewport, chatScroll, loadedTurns.at(-1)?.turn ?? null);
+  const tailBounded = tailEndIndex !== null;
+  const { reading, state } = useChatReading(
+    viewport,
+    chatScroll,
+    loadedTurns.at(-1)?.turn ?? null,
+    displayReady,
+    tailBounded,
+    tailHydrating,
+  );
+  const tailPrependPreservingRef = useRef(false);
   const navigationInput = useMemo(
     () => ({
       historyReady,
@@ -105,20 +135,70 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
       current.firstSeq !== null &&
       previous.firstSeq !== null &&
       current.firstSeq < previous.firstSeq;
-    if (reading.pending && !ownInput && !historyPrepended) return;
+    const tailBatchPrepended =
+      previous !== null &&
+      current.tailStartIndex !== undefined &&
+      previous.tailStartIndex !== undefined &&
+      current.tailStartIndex < previous.tailStartIndex &&
+      current.firstSeq === previous.firstSeq;
+    const tailBatchAppended =
+      previous !== null &&
+      previous.tailEndIndex !== null &&
+      previous.tailEndIndex !== undefined &&
+      current.firstSeq === previous.firstSeq &&
+      (current.tailEndIndex === null ||
+        (current.tailEndIndex !== undefined && current.tailEndIndex > previous.tailEndIndex));
+    const syncHydrationPriority = (): void => {
+      if (current.hydrationPriorityRef !== undefined) {
+        current.hydrationPriorityRef.current = reading.pendingRestoreMode;
+      }
+    };
+    if (reading.pending && !ownInput && !historyPrepended && !tailBatchPrepended) return;
     content.current.applied = current;
     if (current.displayReady && !content.current.opened) {
       content.current.opened = true;
       navigation.reset();
       reading.restore();
+      syncHydrationPriority();
       return;
     }
     if (ownInput) {
       navigation.cancel();
       reading.followTail();
+      syncHydrationPriority();
       return;
     }
-    if (navigation.contentCommitted(historyPrepended)) {
+    if (
+      (reading.pendingRestoreMode === "all" && !current.tailHydrating) ||
+      (reading.pendingRestoreMode === "end" && (tailBatchAppended || current.tailEndIndex === null))
+    ) {
+      if ((tailPrependPreservingRef.current || historyPrepended) && !current.loadingOlder) {
+        tailPrependPreservingRef.current = false;
+        viewport.stopPreserving();
+      }
+      reading.restore();
+      syncHydrationPriority();
+      navigation.reconcile();
+      return;
+    }
+    if (tailBatchPrepended && reading.followingTail && !viewport.preserving) {
+      reading.followTail();
+      syncHydrationPriority();
+      return;
+    }
+    if (navigation.contentCommitted(historyPrepended || tailBatchPrepended)) {
+      if (tailBatchPrepended && tailPrependPreservingRef.current && !current.loadingOlder) {
+        tailPrependPreservingRef.current = false;
+        viewport.stopPreserving();
+      }
+      navigation.reconcile();
+      return;
+    }
+    if (tailBatchPrepended && tailPrependPreservingRef.current && !current.loadingOlder) {
+      tailPrependPreservingRef.current = false;
+      viewport.stopPreserving();
+    }
+    if (tailBatchAppended && !historyPrepended && !tailBatchPrepended) {
       navigation.reconcile();
       return;
     }
@@ -128,32 +208,112 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
       current.firstSeq !== previous.firstSeq ||
       current.lastKey !== previous.lastKey ||
       current.order.length !== previous.order.length ||
+      tailBatchPrepended ||
       current.running !== previous.running ||
       current.steeringId !== previous.steeringId ||
       current.submissionId !== previous.submissionId;
-    if (tipChanged && reading.followingTail) {
+    if (tipChanged && reading.followingTail && current.tailEndIndex === null) {
       navigation.cancel();
       reading.followTail();
     } else navigation.reconcile();
-  }, [reading, navigation]);
+  }, [reading, navigation, viewport]);
+
+  useLayoutEffect(() => {
+    if (beforeTailPrependRef === undefined) return;
+    const handler = (): void => {
+      if (!reading.followingTail && !viewport.preserving) {
+        viewport.beginPreserving();
+        tailPrependPreservingRef.current = true;
+      }
+    };
+    beforeTailPrependRef.current = handler;
+    return () => {
+      if (beforeTailPrependRef.current === handler) {
+        beforeTailPrependRef.current = undefined;
+      }
+    };
+  }, [beforeTailPrependRef, reading, viewport]);
 
   useLayoutEffect(() => {
     let olderFrame: number | null = null;
     const queueOlder = (): void => {
-      if (olderFrame !== null || !content.current.opened || !content.current.input.historyReady)
+      if (
+        olderFrame !== null ||
+        !content.current.opened ||
+        !content.current.input.historyReady ||
+        content.current.input.tailHydrating === true
+      )
         return;
       olderFrame = requestAnimationFrame(() => {
         olderFrame = null;
-        if (content.current.opened && content.current.input.historyReady)
+        if (
+          content.current.opened &&
+          content.current.input.historyReady &&
+          content.current.input.tailHydrating !== true
+        )
           navigation.autoLoadEarlier();
       });
+    };
+    const flushHydration = (pauseFollow: boolean): boolean => {
+      if (content.current.input.tailHydrating !== true) return false;
+      const startedPreserving = !viewport.preserving;
+      if (startedPreserving) {
+        viewport.beginPreserving();
+        tailPrependPreservingRef.current = true;
+      }
+      if (pauseFollow) reading.pauseFollowing();
+      content.current.input.onFlushTailHydration?.();
+      if (
+        startedPreserving &&
+        tailPrependPreservingRef.current &&
+        !content.current.input.loadingOlder
+      ) {
+        tailPrependPreservingRef.current = false;
+        viewport.stopPreserving();
+      }
+      return true;
     };
     const disconnectViewport = viewport.connect({
       scroll: (scroll) => {
         reading.onScroll(scroll);
-        if (scroll.movedByReader && scroll.towardStart) queueOlder();
+        if (content.current.input.hydrationPriorityRef !== undefined) {
+          content.current.input.hydrationPriorityRef.current = reading.pendingRestoreMode;
+        }
+        if (scroll.movedByReader) {
+          if (scroll.towardStart && reading.followingTail) {
+            if (flushHydration(true)) return;
+          } else if (content.current.input.tailHydrating === true) {
+            const approachingHiddenTop =
+              (content.current.input.tailStartIndex ?? 0) > 0 &&
+              scroll.towardStart &&
+              scroll.metrics.top < 600;
+            const approachingHiddenBottom =
+              content.current.input.tailEndIndex !== null &&
+              content.current.input.tailEndIndex !== undefined &&
+              !scroll.towardStart &&
+              scroll.metrics.floor - scroll.metrics.top < 600;
+            if (approachingHiddenTop || approachingHiddenBottom) {
+              if (flushHydration(false)) return;
+            }
+          }
+          if (scroll.towardStart) {
+            queueOlder();
+          }
+        }
       },
-      olderIntent: queueOlder,
+      olderIntent: () => {
+        if (content.current.input.tailHydrating === true) {
+          if (reading.followingTail) {
+            if (flushHydration(true)) return;
+          } else if ((content.current.input.tailStartIndex ?? 0) > 0) {
+            const currentScroll = viewport.readScroll();
+            if (currentScroll === null || currentScroll.metrics.top < 600) {
+              if (flushHydration(false)) return;
+            }
+          }
+        }
+        queueOlder();
+      },
       scrollEnd: () => {
         reading.onScrollEnd();
         navigation.readerSettled();
@@ -172,6 +332,10 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     });
     return () => {
       if (olderFrame !== null) cancelAnimationFrame(olderFrame);
+      if (tailPrependPreservingRef.current) {
+        tailPrependPreservingRef.current = false;
+        viewport.stopPreserving();
+      }
       disconnectViewport();
       disconnectReading();
       content.current.opened = false;
@@ -184,6 +348,13 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     content.current.input = {
       displayReady,
       order,
+      renderedCount,
+      tailStartIndex,
+      tailEndIndex,
+      tailHydrating,
+      onFlushTailHydration,
+      beforeTailPrependRef,
+      hydrationPriorityRef,
       lastKey,
       lastIsUser,
       steeringId,
@@ -194,7 +365,12 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
       ...navigationInput,
     };
     viewport.updateTurns(loadedTurns);
-    const layoutChanged = previous.order !== order || previous.displayReady !== displayReady;
+    const layoutChanged =
+      previous.order !== order ||
+      previous.renderedCount !== renderedCount ||
+      previous.tailStartIndex !== tailStartIndex ||
+      previous.tailEndIndex !== tailEndIndex ||
+      previous.displayReady !== displayReady;
     if (layoutChanged) viewport.invalidate();
     processContent();
     if (layoutChanged) reading.refreshActiveTurn();
@@ -205,6 +381,13 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     navigationInput,
     displayReady,
     order,
+    renderedCount,
+    tailStartIndex,
+    tailEndIndex,
+    tailHydrating,
+    onFlushTailHydration,
+    beforeTailPrependRef,
+    hydrationPriorityRef,
     lastKey,
     lastIsUser,
     steeringId,
@@ -214,26 +397,53 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     chatScroll,
   ]);
 
+  const navigateToTurn = useCallback<ChatNavigation["navigateToTurn"]>(
+    (item) => {
+      if (content.current.input.tailHydrating === true) {
+        content.current.input.onFlushTailHydration?.();
+      }
+      navigation.navigateToTurn(item);
+    },
+    [navigation],
+  );
+
   const returnToBottom = useCallback(() => {
+    if (content.current.input.tailHydrating === true) {
+      content.current.input.onFlushTailHydration?.();
+    }
     navigation.cancel();
     reading.followTail();
   }, [navigation, reading]);
-  const reconcileTail = useCallback(() => {
-    if (reading.followingTail && !reading.pending) reading.followTail();
-  }, [reading]);
-  const adjustBaseline = useCallback(
-    (delta: number) => {
-      viewport.shiftObservation(delta);
-    },
-    [viewport],
-  );
+  const loadEarlier = useCallback(() => {
+    if (content.current.input.tailHydrating === true) {
+      const startedPreserving = !viewport.preserving;
+      if (startedPreserving) {
+        viewport.beginPreserving();
+        tailPrependPreservingRef.current = true;
+      }
+      content.current.input.onFlushTailHydration?.();
+      if (
+        startedPreserving &&
+        tailPrependPreservingRef.current &&
+        !content.current.input.loadingOlder
+      ) {
+        tailPrependPreservingRef.current = false;
+        viewport.stopPreserving();
+      }
+    }
+    navigation.loadEarlier();
+  }, [navigation, viewport]);
   const revealResponseAnnotation = useCallback(
-    (annotation: DraftResponseAnnotation): void => {
+    (annotation: DraftResponseAnnotation): boolean => {
+      if (content.current.input.tailHydrating === true) {
+        content.current.input.onFlushTailHydration?.();
+      }
       navigation.cancel();
       const landing = viewport.scrollToResponseAnnotation(annotation);
-      if (landing === null) return;
+      if (landing === null) return false;
       reading.acceptNavigation(landing);
       if (content.current.input.loadingOlder) viewport.beginPreserving(landing.position);
+      return true;
     },
     [navigation, reading, viewport],
   );
@@ -243,11 +453,9 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     columnRef,
     ...state,
     busyTurn,
-    navigateToTurn: navigation.navigateToTurn,
+    navigateToTurn,
     revealResponseAnnotation,
-    loadEarlier: navigation.loadEarlier,
+    loadEarlier,
     returnToBottom,
-    reconcileTail,
-    adjustBaseline,
   };
 }

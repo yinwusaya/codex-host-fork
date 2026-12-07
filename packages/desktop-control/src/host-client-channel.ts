@@ -6,6 +6,8 @@ import {
   clientChannelEventSchema,
   clientThreadSnapshotSchema,
   harnessInstallationRequestTimeoutMs,
+  hostExtensionRequestTimeoutMs,
+  GROUP_ROOMS_CAPABILITY,
   THREAD_SECTION_CAPABILITY,
   jsonRpcErrorSchema,
   type ClientChannelDescriptor,
@@ -120,6 +122,7 @@ export class HostClientChannel {
       this.descriptor = descriptor;
       const url = new URL(`http://127.0.0.1:${descriptor.port}/v1/events`);
       url.searchParams.set(THREAD_SECTION_CAPABILITY, "1");
+      url.searchParams.set(GROUP_ROOMS_CAPABILITY, "1");
       if (this.cursor) {
         url.searchParams.set("epoch", this.cursor.epoch);
         url.searchParams.set("after", String(this.cursor.sequence));
@@ -239,9 +242,43 @@ export class HostClientChannel {
     return this.post(
       "/v1/rpc",
       { method, params },
-      timeoutMs ?? harnessInstallationRequestTimeoutMs(method, params) ?? 120_000,
+      timeoutMs ??
+        harnessInstallationRequestTimeoutMs(method, params) ??
+        hostExtensionRequestTimeoutMs(method) ??
+        120_000,
     );
   }
+  async followThread(
+    threadId: string,
+    signal: AbortSignal,
+    onDisconnect?: () => void,
+  ): Promise<void> {
+    if (this.descriptor.capabilities?.nativeThreadFollow !== 1) return;
+    const connection = this.controller;
+    if (!this.online || !connection) throw new Error("CH is disconnected");
+    const url = new URL(`http://127.0.0.1:${this.descriptor.port}/v1/follow`);
+    url.searchParams.set("threadId", threadId);
+    const followSignal = AbortSignal.any([signal, connection.signal]);
+    const response = await fetch(url, {
+      redirect: "error",
+      headers: { authorization: `Bearer ${this.descriptor.token}` },
+      signal: followSignal,
+    });
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
+      throw new Error("Host refused Thread observation");
+    }
+    const reader = response.body.getReader();
+    const drain = async () => {
+      // The body carries heartbeat bytes only.
+      while (!(await reader.read()).done) {}
+    };
+    const disconnected = () => {
+      if (!followSignal.aborted) onDisconnect?.();
+    };
+    void drain().then(disconnected, disconnected);
+  }
+
   get peerDelegationSupported(): boolean {
     return this.descriptor.capabilities?.peerDelegation === 1;
   }

@@ -6,6 +6,7 @@ import path from "node:path";
 import type { AddressInfo } from "node:net";
 import {
   PEER_DELEGATION_CHANNEL_METHOD,
+  PEER_WATCH_NUDGE_METHOD,
   clientChannelCursorSchema,
   clientChannelResponseSchema,
   clientSnapshotRequestSchema,
@@ -13,6 +14,7 @@ import {
   type ClientThreadSnapshot,
   type ClientChannelResponse,
   CLIENT_REQUEST_LIMIT_BYTES,
+  GROUP_ROOMS_CAPABILITY,
   THREAD_SECTION_CAPABILITY,
 } from "@codexhost/shared-contracts";
 import type { JsonValue } from "@codexhost/protocol-core";
@@ -26,6 +28,7 @@ export interface ClientChannelTarget {
   readonly clientEvents: ClientChannelEvents;
   handleClientRequest(method: string, params: unknown): Promise<unknown>;
   clientSnapshot(threadId: string, options?: ClientSnapshotOptions): Promise<ClientThreadSnapshot>;
+  followNativeThread?(threadId: string): (() => void) | undefined;
   respondClient(input: ClientChannelResponse): Promise<{ resolved: boolean }>;
 }
 async function body(request: IncomingMessage): Promise<Record<string, unknown>> {
@@ -53,6 +56,8 @@ export async function startClientChannelServer(options: {
   shutdown?: { runningTasks(): number; stop(): void; isStopping?(): boolean };
   /** When provided, advertises `capabilities.peerDelegation=1` and routes internal peer delegation exclusively here. */
   peerDelegation?: (params: unknown) => Promise<{ result: JsonValue }>;
+  /** When provided, routes internal remote-peer watch nudges from A-side Web server exclusively here. */
+  peerWatchNudge?: (params: unknown) => Promise<{ result: JsonValue }> | { result: JsonValue };
   nativeSession?: (streams: RemoteAppServerSessionStreams) => RemoteAppServerSession;
   externalSession?: (streams: RemoteAppServerSessionStreams) => RemoteAppServerSession;
   desktopSession?: (
@@ -60,6 +65,10 @@ export async function startClientChannelServer(options: {
     request: IncomingMessage,
   ) => RemoteAppServerSession;
 }) {
+  const followNativeThread =
+    options.owner === "service"
+      ? options.target.followNativeThread?.bind(options.target)
+      : undefined;
   const token = randomBytes(32).toString("hex");
   const authorized = (request: IncomingMessage): boolean => {
     const auth = request.headers.authorization;
@@ -75,6 +84,14 @@ export async function startClientChannelServer(options: {
       });
       response.end(JSON.stringify(value));
     };
+    const heartbeatUntilClose = (unsubscribe: () => void) => {
+      const heartbeat = setInterval(() => response.write("\n"), 15_000);
+      heartbeat.unref();
+      response.once("close", () => {
+        clearInterval(heartbeat);
+        unsubscribe();
+      });
+    };
     void (async () => {
       if (!authorized(request)) {
         reply(401, { error: { code: -32001, message: "Unauthorized" } });
@@ -89,6 +106,7 @@ export async function startClientChannelServer(options: {
             })
           : undefined;
         const supportsSections = url.searchParams.get(THREAD_SECTION_CAPABILITY) === "1";
+        const supportsGroups = url.searchParams.get(GROUP_ROOMS_CAPABILITY) === "1";
         response.writeHead(200, {
           "content-type": "application/x-ndjson",
           "cache-control": "no-store",
@@ -98,20 +116,30 @@ export async function startClientChannelServer(options: {
             response.destroy();
             throw new Error("Slow client detached");
           }
-          // A legacy client still needs to advance past the hidden sequence.
-          const frame =
-            event.type === "sections-changed" && !supportsSections
-              ? { type: "hello", version: 1, cursor: event.cursor, reset: true }
-              : event;
+          // A legacy client still needs to advance past hidden capability-gated sequences.
+          const hidden =
+            (event.type === "sections-changed" && !supportsSections) ||
+            (event.type === "groups-changed" && !supportsGroups);
+          const frame = hidden
+            ? { type: "hello", version: 1, cursor: event.cursor, reset: true }
+            : event;
           response.write(JSON.stringify(frame) + "\n");
         }, after);
-        const heartbeat = setInterval(() => response.write("\n"), 15_000);
-        heartbeat.unref();
-        response.on("close", () => {
-          clearInterval(heartbeat);
-          remove();
-        });
+        heartbeatUntilClose(remove);
         return;
+      }
+      if (request.method === "GET" && url.pathname === "/v1/follow" && followNativeThread) {
+        const threadId = url.searchParams.get("threadId");
+        if (!threadId) {
+          reply(400, { error: { code: -32602, message: "threadId is required" } });
+          return;
+        }
+        const unfollow = followNativeThread(threadId);
+        if (unfollow) {
+          heartbeatUntilClose(unfollow);
+          response.writeHead(200, { "cache-control": "no-store" }).flushHeaders();
+          return;
+        }
       }
       if (request.method !== "POST") {
         reply(404, { error: { code: -32601, message: "Not found" } });
@@ -129,6 +157,12 @@ export async function startClientChannelServer(options: {
         if (input.method === PEER_DELEGATION_CHANNEL_METHOD) {
           if (options.peerDelegation) {
             reply(200, await options.peerDelegation(input.params));
+          } else {
+            reply(200, { error: { code: -32601, message: "Client method is not available" } });
+          }
+        } else if (input.method === PEER_WATCH_NUDGE_METHOD) {
+          if (options.peerWatchNudge) {
+            reply(200, await options.peerWatchNudge(input.params));
           } else {
             reply(200, { error: { code: -32601, message: "Client method is not available" } });
           }
@@ -219,9 +253,10 @@ export async function startClientChannelServer(options: {
     token,
     startedAt: Date.now(),
     epoch: options.target.clientEvents.epoch,
-    ...(options.peerDelegation || options.nativeSession
+    ...(followNativeThread || options.peerDelegation || options.nativeSession
       ? {
           capabilities: {
+            ...(followNativeThread ? { nativeThreadFollow: 1 as const } : {}),
             ...(options.peerDelegation ? { peerDelegation: 1 as const } : {}),
             ...(options.nativeSession ? { threadReferenceContext: 1 as const } : {}),
           },

@@ -283,6 +283,15 @@ describe("real ACP background owner lifecycle", () => {
         response: { type: "approval", actionId: "allow" },
       }),
     ).toMatchObject({ ok: false, error: { code: "invalidState" } });
+    // Let the fake ACP child receive the cancelled permission and emit its delayed
+    // tail tool_call_update; it must not spuriously start idle wake observation.
+    await waitFor(
+      async () =>
+        (await wireReplies(fixture.transport)).permission?.outcome?.outcome === "cancelled",
+      "cancelled permission reply",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await waitFor(() => fixture.session.hasBackgroundWork?.() === false, "ordinary tool completed");
     expect(events(fixture.outputs)).toContainEqual(
       expect.objectContaining({
         type: "item.completed",
@@ -295,11 +304,6 @@ describe("real ACP background owner lifecycle", () => {
           }),
         }),
       }),
-    );
-    await waitFor(
-      async () =>
-        (await wireReplies(fixture.transport)).permission?.outcome?.outcome === "cancelled",
-      "ordinary tool Approval cancelled",
     );
   });
 

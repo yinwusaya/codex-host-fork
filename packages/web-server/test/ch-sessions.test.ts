@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readdirSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { it, type TestContext } from "node:test";
 import { setImmediate as immediate } from "node:timers/promises";
 import {
@@ -1464,10 +1464,14 @@ it("resolves an existing unbound draft summary without native reads, then follow
     [{ id: canonical, blank: false }],
   );
   assert.deepEqual(
-    host.requests.map((req) => ({ method: req.method, threadId: req.params.threadId })),
+    host.requests.map((req) => ({
+      method: req.method,
+      threadId: req.params.threadId,
+      ...(req.params.threadIds ? { threadIds: req.params.threadIds } : {}),
+    })),
     [
       { method: "codexhost/thread/tree/read", threadId: undefined },
-      { method: "codexhost/thread/inspect", threadId: canonical },
+      { method: "codexhost/thread/ownership/list", threadId: undefined, threadIds: [canonical] },
       { method: "thread/read", threadId: canonical },
     ],
   );
@@ -2070,7 +2074,7 @@ it("shares native project changes and keeps removed projects' sessions in the We
   const host = new FakeChHost();
   host.projectSnapshot.nativeProjects = true;
   host.projectSnapshot.projects = [
-    { id: "owned", name: "Desktop", rootPaths: [cwd, join(root, "second")] },
+    { id: "owned", name: "Desktop", rootPaths: [`${cwd}${sep}`, join(root, "second")] },
   ];
   const selected = host.add("selected", join(root, "worktree"), "Selected", false);
   selected.projectId = "owned";
@@ -2133,6 +2137,12 @@ it("shares native project changes and keeps removed projects' sessions in the We
   assert.equal(workspaces.list().length, 1, "Native multi-root projects use one row");
   const original = workspaces.ownerOf("selected");
   assert.ok(original);
+  const reopened = (await call("workspace/create", { path: cwd })) as {
+    workspace: { workspaceId: string };
+    created: boolean;
+  };
+  assert.equal(reopened.created, false);
+  assert.equal(reopened.workspace.workspaceId, original.workspaceId);
   assert.equal(workspaces.ownerOf("migrated")?.workspaceId, original.workspaceId);
   assert.equal(workspaces.ownerOf("rooted")?.workspaceId, original.workspaceId);
   assert.equal(workspaces.ownerOf("child-folder"), undefined);
@@ -2157,7 +2167,6 @@ it("shares native project changes and keeps removed projects' sessions in the We
     rpc,
     "test-epoch",
     "0.26.0",
-    [root],
   )) as { workspaceId: string };
   assert.equal(workspaces.get(peer.workspaceId)?.projectId, "created");
   assert.equal(workspaces.get(peer.workspaceId)?.title, "Remote project");

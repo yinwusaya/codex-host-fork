@@ -193,7 +193,7 @@ export async function runSharedHostService(
           new Set([
             ...official.officialRuntimeScope.owner.activeThreadIds,
             ...[host, ...desktops].flatMap((owner) => owner.runningThreadIds()),
-          ]).size;
+          ]).size + (host.hostExtensions?.activeOperationCount() ?? 0);
         const running = host.run();
         let stopping = false;
         const stop = () => {
@@ -209,6 +209,7 @@ export async function runSharedHostService(
           stockCodex: values["stock-codex"] ?? "",
           official,
           owner,
+          sharedExternalStoreOwner: host.sharedExternalStoreOwner(),
           hostExtensions: host.hostExtensions,
           store,
           prices,
@@ -246,9 +247,11 @@ export async function runSharedHostService(
               clientEvents: host.clientEvents,
               handleClientRequest: (method, params) => host.handleClientRequest(method, params),
               clientSnapshot: (id, snapshotOptions) => host.clientSnapshot(id, snapshotOptions),
+              followNativeThread: (id) => host.followNativeThread(id),
               respondClient: (input) => host.respondClient(input),
             },
             peerDelegation: (params) => registry.handlePeerDelegationChannelRequest(params),
+            peerWatchNudge: (params) => registry.handlePeerWatchNudgeChannelRequest(params),
           });
           console = await startConsoleControlServer({
             environment: env,

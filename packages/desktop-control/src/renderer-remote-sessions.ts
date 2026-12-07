@@ -318,6 +318,7 @@ export async function rendererRemoteSession(
       turnId,
       epoch: generation.epoch,
       supportsDelivery: true,
+      supportsQueueReorder: true,
       ...(result.thread.canAcceptDirectInput === false ? { readOnly: true } : {}),
     };
   }
