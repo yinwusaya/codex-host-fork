@@ -12,6 +12,7 @@ import type { DelegationControlRegistration } from "../src/delegation-types.js";
 import { SharedThreadBridge } from "../src/shared-thread-bridge.js";
 import { SharedThreadOwner } from "../src/shared-thread-owner.js";
 import {
+  closeFixture,
   createFixture,
   JsonLineCollector,
   readJsonLine,
@@ -161,7 +162,13 @@ it.each(["shared", "stale SSH copy", "legacy SSH"] as const)(
         return undefined;
       },
     });
-    cleanup.push(() => stopFixture(viewer));
+    const official = new JsonLineCollector(viewer.official.stdin);
+    let delegationSettled: Promise<unknown> | undefined;
+    cleanup.push(async () => {
+      await closeFixture(viewer);
+      await delegationSettled;
+      rmSync(viewer.mappingStoreDirectory, { recursive: true, force: true });
+    });
     await viewer.ready;
     if (!api) throw new Error("Missing viewer registration");
     const parentId = placement === "legacy SSH" ? "legacy-only-parent" : sharedParent;
@@ -179,9 +186,9 @@ it.each(["shared", "stale SSH copy", "legacy SSH"] as const)(
       });
     }
     const pending = api.start({ harnessId: "codex", parentThreadId: parentId, task: "Review" });
+    delegationSettled = pending.catch(() => undefined);
     async function respond(method: string, response: Record<string, unknown>) {
-      const request = await readJsonLine(viewer.official.stdin);
-      expect(request.method).toBe(method);
+      const request = await official.waitFor((message) => message.method === method);
       viewer.official.stdout.write(JSON.stringify({ id: request.id, ...response }) + "\n");
       return request.params;
     }
@@ -195,6 +202,11 @@ it.each(["shared", "stale SSH copy", "legacy SSH"] as const)(
     await respond("thread/name/set", { result: {} });
     await respond("turn/start", { result: { turn: { id: "turn" } } });
     await expect(pending).resolves.toMatchObject({ threadId: "child", turnId: "turn" });
+    expect(official.messages.map((message) => message.method)).toEqual([
+      "thread/start",
+      "thread/name/set",
+      "turn/start",
+    ]);
     expect(
       await viewer.mappingStore.getDelegationByChild(hostThreadIdSchema.parse("child")),
     ).toMatchObject({
