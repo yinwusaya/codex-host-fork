@@ -3893,7 +3893,8 @@ export function installRendererBindingProbe(
         reconcileComposerNativeControls(mounted.control, hideCodexControls, hideCodexControls);
         showCodexUsageGateStatus(mounted, mounted.codexUsageGate.refresh());
         if (
-          composerHandoffAvailable(composer, rawModelHostId(composer)) !== mounted.handoffAvailable ||
+          composerHandoffAvailable(composer, rawModelHostId(composer)) !==
+            mounted.handoffAvailable ||
           mounted.remoteCodexPermissions.view() !== mounted.renderedRemoteCodexPermissions ||
           (mounted.renderedRemoteCodexPermissions !== undefined &&
             mounted.renderedRemoteCodexPermissions.status !== "unsupported" &&
