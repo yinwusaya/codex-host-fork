@@ -239,7 +239,7 @@ describe("official Codex discovery and channel classification", () => {
 
     const discovered = await discoverOfficialCodexExecutable(
       "",
-      { PATH: path.dirname(oldBin), HOME: root },
+      { PATH: path.dirname(oldBin), HOME: root, PATHEXT: ".exe" },
       isWindows ? { readVersion: async (command) => (command === oldBin ? "0.150.0" : null) } : {},
     );
 
