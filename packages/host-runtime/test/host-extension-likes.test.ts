@@ -310,6 +310,17 @@ describe("HostExtensionManager likes", () => {
     expect(
       fetchCalls.some((url) => url.includes("/extensions/like") || url.includes("stats.json")),
     ).toBe(false);
+
+    // The catalog response precedes the atomic disk cache write.
+    const cacheFile = path.join(dataDir, "cache", "host-extension-catalog.v2.json");
+    await vi.waitFor(
+      async () => {
+        expect(JSON.parse(await readFile(cacheFile, "utf8"))).toMatchObject({
+          extensions: expect.arrayContaining([expect.objectContaining({ id: "focus-pomodoro" })]),
+        });
+      },
+      { timeout: process.platform === "win32" ? 10_000 : 5_000 },
+    );
   });
 
   it("preserves last-known remote likes on transient stats outage and enforces the in-memory cap if disk write fails", async () => {
