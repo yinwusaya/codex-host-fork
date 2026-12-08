@@ -830,13 +830,16 @@ it("preserves relay eligibility for queued hop-0 human wakes started after expli
   );
   const aAfterBreakerTurn = await started(a!.threadId, breakerTurnA);
   await answer(aAfterBreakerTurn, 0, "a handled post-breaker handoff");
-  await vi.waitFor(async () =>
-    expect((await read(roomId)).at(-1)).toMatchObject({
-      senderType: "agent",
-      senderHandle: "a",
-      hopCount: 1,
-      content: "a handled post-breaker handoff",
-    }),
+  await vi.waitFor(
+    async () =>
+      expect((await read(roomId)).at(-1)).toMatchObject({
+        senderType: "agent",
+        senderHandle: "a",
+        hopCount: 1,
+        content: "a handled post-breaker handoff",
+      }),
+    // The Turn completes before the final group reply has been persisted.
+    { timeout: process.platform === "win32" ? 10_000 : 5_000 },
   );
 
   // Verify member B was never woken by the stale pre-pause handoff.
