@@ -42,9 +42,9 @@ async function runGit(cwd: string, args: string[]): Promise<string> {
 async function initTempRepo(prefix = "ch-web-git-"): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
   await runGit(dir, ["init", "-b", "main"]);
-  await runGit(dir, ["config", "core.autocrlf", "false"]);
   await runGit(dir, ["config", "user.name", "Test Author"]);
   await runGit(dir, ["config", "user.email", "test@example.com"]);
+  await runGit(dir, ["config", "core.autocrlf", "false"]);
   return dir;
 }
 
