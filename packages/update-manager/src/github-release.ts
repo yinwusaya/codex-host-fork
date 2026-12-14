@@ -32,8 +32,6 @@ export const CODEXHOST_CNB_LATEST_MANIFEST_URL =
 
 const REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
 const SHA256_DIGEST_PATTERN = /^sha256:([0-9a-f]{64})$/u;
-const RELEASE_NOTES_URL_PATTERN =
-  /^https:\/\/github\.com\/BytePioneer-AI\/codex-host\/releases\/tag\/(v[0-9A-Za-z.+-]+)$/u;
 
 export function validateRepoSlug(repo: string, label = "repository"): string {
   if (!REPO_SLUG_PATTERN.test(repo) || repo.includes("..")) {

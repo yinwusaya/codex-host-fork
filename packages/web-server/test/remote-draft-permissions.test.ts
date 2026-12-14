@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import type { RemoteSessionOperation } from "@codexhost/shared-contracts";
+import { nativePermissionView } from "@codexhost/session-runtime/session-presentation";
+import { harnessInspectionSchema, type RemoteSessionOperation } from "@codexhost/shared-contracts";
 import { RemoteProjectDraft } from "../src/remote-project-draft.ts";
 
 it("advertises remote Codex draft permissions and forwards only an explicit allowed mode", async () => {
@@ -23,14 +24,16 @@ it("advertises remote Codex draft permissions and forwards only an explicit allo
   };
   const call = async (operation: RemoteSessionOperation) =>
     operation.kind === "projectHarnesses" ? [] : inspection;
-  await draft.loadPermissions(call, async () => inspection);
+  await draft.initialize(call, async (id) => ({
+    view: nativePermissionView(id, harnessInspectionSchema.parse(inspection), false),
+  }));
 
   const start = { kind: "startSelected", ...target, model: "native", harnessId: "codex" };
   assert.equal(draft.summary().projections.values.nativePermissions?.selectable, true);
   assert.equal(draft.summary().projections.values.permissions.currentValue, "");
   assert.deepEqual(await draft.startOperation(call), start);
 
-  assert.throws(() => draft.selectPermission(":danger-full-access"), /available remote permission/);
+  assert.throws(() => draft.selectPermission(":danger-full-access"), /Mode not advertised/);
   draft.selectPermission(":workspace");
   assert.equal(draft.summary().projections.values.permissions.currentValue, ":workspace");
   assert.deepEqual(await draft.startOperation(call), { ...start, permissionModeId: ":workspace" });
