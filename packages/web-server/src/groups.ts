@@ -1,17 +1,22 @@
 import {
   GROUPS_ADD_MEMBER_METHOD,
+  GROUPS_CANCEL_WAKE_METHOD,
   GROUPS_CHANGED_EVENT,
   GROUPS_CREATE_METHOD,
   GROUPS_DELETE_METHOD,
   GROUPS_GET_METHOD,
   GROUPS_INSPECT_CWD_METHOD,
   GROUPS_INSPECT_MEMBER_CONFIG_METHOD,
+  GROUPS_INSPECT_USAGE_METHOD,
+  GROUPS_COMPACT_MEMBER_METHOD,
   GROUPS_LIST_METHOD,
   GROUPS_POST_MESSAGE_METHOD,
   GROUPS_READ_MEMORY_METHOD,
   GROUPS_READ_MESSAGES_METHOD,
   GROUPS_REBIND_MEMBER_METHOD,
   GROUPS_REMOVE_MEMBER_METHOD,
+  GROUPS_RESET_MEMBER_METHOD,
+  GROUPS_RESET_MEMBERS_METHOD,
   GROUPS_STOP_METHOD,
   GROUPS_UPDATE_MEMBER_CONFIG_METHOD,
   GROUPS_UPDATE_MEMBER_METHOD,
@@ -19,6 +24,8 @@ import {
   GROUPS_UPDATE_METHOD,
   groupsAddMemberParamsSchema,
   groupsAddMemberResultSchema,
+  groupsCancelWakeParamsSchema,
+  groupsCancelWakeResultSchema,
   groupsCreateParamsSchema,
   groupsCreateResultSchema,
   groupsDeleteParamsSchema,
@@ -29,6 +36,10 @@ import {
   groupsInspectCwdResultSchema,
   groupsInspectMemberConfigParamsSchema,
   groupsInspectMemberConfigResultSchema,
+  groupsInspectUsageParamsSchema,
+  groupsInspectUsageResultSchema,
+  groupsCompactMemberParamsSchema,
+  groupsCompactMemberResultSchema,
   groupsListParamsSchema,
   groupsListResultSchema,
   groupsPostMessageParamsSchema,
@@ -41,6 +52,10 @@ import {
   groupsRebindMemberResultSchema,
   groupsRemoveMemberParamsSchema,
   groupsRemoveMemberResultSchema,
+  groupsResetMemberParamsSchema,
+  groupsResetMemberResultSchema,
+  groupsResetMembersParamsSchema,
+  groupsResetMembersResultSchema,
   groupsStopParamsSchema,
   groupsStopResultSchema,
   groupsUpdateMemberConfigParamsSchema,
@@ -51,16 +66,28 @@ import {
   groupsUpdateMemoryResultSchema,
   groupsUpdateParamsSchema,
   groupsUpdateResultSchema,
+  harnessCommandCatalogSchema,
   harnessConfigurationStateSchema,
   harnessInspectionSchema,
   hostThreadIdSchema,
+  remotePeerHostIdSchema,
+  sameHarnessModelRef,
+  threadCommandExecuteResultSchema,
   threadInspectionSchema,
+  threadUsageInspectionSchema,
+  type GroupCreateMemberInput,
   type GroupMember,
   type GroupMemberConfigSnapshot,
+  type GroupMemberUsageSnapshot,
+  type GroupMemberRemoteHost,
   type GroupMessage,
   type GroupRoom,
+  type GroupsResetMemberResult,
+  type GroupsResetMembersResult,
   type HarnessConfigurationState,
   type HarnessInspection,
+  type HarnessModelRef,
+  type RemotePeerHostId,
 } from "@codexhost/shared-contracts";
 import type { z } from "zod";
 import type { ChHostClient } from "./ch-host-client.ts";
@@ -94,6 +121,7 @@ export interface RemoteGroupPeer {
 export interface RemoteGroupPeerSource {
   peers(): readonly RemoteGroupPeer[];
   peer(hostId: string): RemoteGroupPeer | undefined;
+  memberHost?(hostId: string): GroupMemberRemoteHost | undefined;
   subscribe?(listener: (event: { hostId: string; roomId?: string }) => void): () => void;
 }
 
@@ -125,10 +153,28 @@ export function remoteGroupRoomIdentity(
   throw new RpcError("remote/identity-invalid", "Invalid remote Group Chat identity");
 }
 
+function projectRemoteOwnedThreadId(
+  roomHostId: string,
+  memberHostId: string | undefined,
+  rawThreadId: string,
+) {
+  // When remote Host B hosts a mixed room with a member on B's peer C, namespace
+  // `(memberHostId, rawThreadId)` inside B's projection so B's local thread `t`
+  // and C's thread `t` never collide on Viewer A, without treating B's peer ID as A's.
+  const scopedRaw =
+    memberHostId !== undefined && memberHostId !== roomHostId
+      ? `${memberHostId}\0${rawThreadId}`
+      : rawThreadId;
+  return hostThreadIdSchema.parse(remoteSessionId(roomHostId, scopedRaw));
+}
+
 function projectRemoteMember(hostId: string, member: GroupMember): GroupMember {
   return {
     ...member,
-    threadId: hostThreadIdSchema.parse(remoteSessionId(hostId, member.threadId)),
+    threadId: projectRemoteOwnedThreadId(hostId, member.hostId, member.threadId),
+    formerThreadIds: (member.formerThreadIds ?? []).map((id) =>
+      projectRemoteOwnedThreadId(hostId, member.hostId, id),
+    ),
   };
 }
 
@@ -158,7 +204,11 @@ function projectRemoteMessage(hostId: string, message: GroupMessage): GroupMessa
     roomId: remoteGroupRoomId(hostId, message.roomId),
     ...(message.senderThreadId !== undefined
       ? {
-          senderThreadId: hostThreadIdSchema.parse(remoteSessionId(hostId, message.senderThreadId)),
+          senderThreadId: projectRemoteOwnedThreadId(
+            hostId,
+            message.senderHostId,
+            message.senderThreadId,
+          ),
         }
       : {}),
   };
@@ -167,11 +217,42 @@ function projectRemoteMessage(hostId: string, message: GroupMessage): GroupMessa
 function projectRemoteMemberConfigSnapshot(
   hostId: string,
   snapshot: GroupMemberConfigSnapshot,
+  remote?: GroupMemberRemoteHost,
 ): GroupMemberConfigSnapshot {
   return {
     ...snapshot,
-    threadId: hostThreadIdSchema.parse(remoteSessionId(hostId, snapshot.threadId)),
+    threadId: projectRemoteOwnedThreadId(hostId, snapshot.hostId, snapshot.threadId),
+    ...(remote !== undefined ? { remote } : {}),
   };
+}
+
+function projectRemoteMemberUsageSnapshot(
+  hostId: string,
+  snapshot: GroupMemberUsageSnapshot,
+  remote?: GroupMemberRemoteHost,
+): GroupMemberUsageSnapshot {
+  return {
+    ...snapshot,
+    threadId: projectRemoteOwnedThreadId(hostId, snapshot.hostId, snapshot.threadId),
+    ...(remote !== undefined ? { remote } : {}),
+  };
+}
+
+function parseRemoteThreadLink(
+  raw: string,
+): { readonly hostId: string; readonly threadId: string } | undefined {
+  if (!raw.startsWith("thread://")) return undefined;
+  try {
+    const parsed = new URL(raw);
+    const threadId = decodeURIComponent(
+      `${parsed.hostname}${parsed.pathname}`.replace(/^\/+/u, ""),
+    ).trim();
+    const hostId = parsed.searchParams.get("hostId")?.trim() ?? "";
+    if (!threadId || !hostId || hostId === "local") return undefined;
+    return { hostId, threadId };
+  } catch {
+    return undefined;
+  }
 }
 
 function mergeMemberConfigurationState(
@@ -243,8 +324,28 @@ function isUnsupportedGroupMethodError(error: unknown): boolean {
   );
 }
 
+/**
+ * Session reset is a newer group method: an outdated Peer or local Host answers with a raw
+ * method-not-found. Replace that with the same actionable upgrade hint the other new group
+ * capabilities use, and pass every other failure through untouched.
+ */
+function unsupportedResetError(error: unknown, peer: RemoteGroupPeer | undefined): unknown {
+  if (!isUnsupportedGroupMethodError(error)) return error;
+  return new RpcError(
+    "groups/unsupported",
+    peer === undefined
+      ? "This Host version does not support resetting group member sessions; update codexhost and try again."
+      : `Remote peer “${peer.displayName}” does not support resetting group member sessions; update the remote host.`,
+  );
+}
+
 export interface WebGroupsOptions {
   readonly remoteListTimeoutMs?: number;
+}
+
+export interface WebGroupsSidebarVisibility {
+  readonly hiddenIds: ReadonlySet<string>;
+  readonly visibleIds: ReadonlySet<string>;
 }
 
 /** Multi-Harness Group Chat aggregator across the local shared Host and connected remote Peers. */
@@ -253,6 +354,10 @@ export class WebGroups {
   private readonly unsubscribeRemote: (() => void) | undefined;
   private readonly remoteListTimeoutMs: number;
   private readonly realtimeSeqByRoom = new Map<string, number>();
+  private readonly roomVisibilityCache = new Map<
+    string,
+    { readonly hidden: ReadonlySet<string>; readonly visible: ReadonlySet<string> }
+  >();
   private realtimeGlobalSeq = 0;
   private closed = false;
 
@@ -315,6 +420,169 @@ export class WebGroups {
     else this.events.emit(GROUPS_CHANGED_EVENT);
   }
 
+  private recordRoomVisibility(room: GroupRoom): void {
+    const hidden = new Set<string>();
+    const visible = new Set<string>();
+    for (const member of room.members) {
+      if (member.status === "removed") continue;
+      if (member.showInSidebar === false) hidden.add(member.threadId);
+      else visible.add(member.threadId);
+    }
+    this.roomVisibilityCache.set(room.roomId, { hidden, visible });
+  }
+
+  private replaceScopeRoomVisibility(
+    rooms: readonly GroupRoom[],
+    predicate: (roomId: string) => boolean,
+  ): void {
+    for (const roomId of [...this.roomVisibilityCache.keys()]) {
+      if (predicate(roomId)) this.roomVisibilityCache.delete(roomId);
+    }
+    for (const room of rooms) this.recordRoomVisibility(room);
+  }
+
+  /** Cached sidebar member visibility across local and remote group rooms. */
+  sidebarVisibility(): WebGroupsSidebarVisibility {
+    const hiddenIds = new Set<string>();
+    const visibleIds = new Set<string>();
+    for (const entry of this.roomVisibilityCache.values()) {
+      for (const id of entry.visible) visibleIds.add(id);
+      for (const id of entry.hidden) hiddenIds.add(id);
+    }
+    for (const id of visibleIds) hiddenIds.delete(id);
+    return { hiddenIds, visibleIds };
+  }
+
+  private resolveMemberHostMeta(hostId: RemotePeerHostId): GroupMemberRemoteHost {
+    const direct = this.remotePeers?.memberHost?.(hostId);
+    if (direct !== undefined) return direct;
+    const peer = this.remotePeers?.peer(hostId);
+    if (peer !== undefined) {
+      return {
+        hostId,
+        displayName: peer.displayName,
+        state: peer.state,
+        ...(peer.color !== undefined ? { color: peer.color } : {}),
+        online: peer.online,
+        ...(peer.attachments === true ? { attachments: true } : {}),
+        ...(peer.filePreview === true ? { filePreview: true } : {}),
+      };
+    }
+    return {
+      hostId,
+      displayName: hostId,
+      state: "offline",
+      online: false,
+    };
+  }
+
+  private projectLocalMixedMember(member: GroupMember): GroupMember {
+    if (member.hostId === undefined) return member;
+    return {
+      ...member,
+      threadId: hostThreadIdSchema.parse(remoteSessionId(member.hostId, member.threadId)),
+      ...(member.formerThreadIds !== undefined
+        ? {
+            formerThreadIds: member.formerThreadIds.map((id) =>
+              hostThreadIdSchema.parse(remoteSessionId(member.hostId!, id)),
+            ),
+          }
+        : {}),
+      remote: this.resolveMemberHostMeta(member.hostId),
+    };
+  }
+
+  private projectLocalMixedRoom(room: GroupRoom): GroupRoom {
+    if (!room.members.some((member) => member.hostId !== undefined)) return room;
+    return {
+      ...room,
+      members: room.members.map((member) => this.projectLocalMixedMember(member)),
+    };
+  }
+
+  private projectLocalMixedMessage(message: GroupMessage): GroupMessage {
+    if (message.senderHostId === undefined || message.senderThreadId === undefined) return message;
+    return {
+      ...message,
+      senderThreadId: hostThreadIdSchema.parse(
+        remoteSessionId(message.senderHostId, message.senderThreadId),
+      ),
+    };
+  }
+
+  private requireOnlineRemoteMemberPeer(hostId: string): RemotePeerHostId {
+    const parsed = remotePeerHostIdSchema.safeParse(hostId);
+    if (!parsed.success) {
+      throw new RpcError(
+        "groups/invalid",
+        "Cross-host group chat only supports paired remote peers.",
+      );
+    }
+    const peer = this.remotePeers?.peer(parsed.data);
+    if (!peer || !peer.online) {
+      throw new RpcError("remote/offline", "Remote peer is offline.");
+    }
+    return parsed.data;
+  }
+
+  private unwrapLocalMemberInput(input: GroupCreateMemberInput): GroupCreateMemberInput {
+    if (input.kind === "existing") {
+      const link = parseRemoteThreadLink(input.threadId);
+      const identity = link ?? remoteSessionIdentity(input.threadId);
+      if (identity !== undefined) {
+        if (input.hostId !== undefined && input.hostId !== identity.hostId) {
+          throw new RpcError(
+            "groups/invalid",
+            "Existing member hostId does not match the remote thread.",
+          );
+        }
+        const hostId = this.requireOnlineRemoteMemberPeer(identity.hostId);
+        return {
+          ...input,
+          hostId,
+          threadId: hostThreadIdSchema.parse(identity.threadId),
+        };
+      }
+      if (input.hostId !== undefined) {
+        this.requireOnlineRemoteMemberPeer(input.hostId);
+      }
+      return input;
+    }
+    if (input.hostId !== undefined) {
+      this.requireOnlineRemoteMemberPeer(input.hostId);
+    }
+    return input;
+  }
+
+  private unwrapLocalRebindTarget(
+    threadId: z.infer<typeof hostThreadIdSchema>,
+    hostId: RemotePeerHostId | undefined,
+  ): {
+    readonly threadId: z.infer<typeof hostThreadIdSchema>;
+    readonly hostId?: RemotePeerHostId | undefined;
+  } {
+    const link = parseRemoteThreadLink(threadId);
+    const identity = link ?? remoteSessionIdentity(threadId);
+    if (identity !== undefined) {
+      if (hostId !== undefined && hostId !== identity.hostId) {
+        throw new RpcError(
+          "groups/invalid",
+          "Replacement member hostId does not match the remote thread.",
+        );
+      }
+      const verifiedHostId = this.requireOnlineRemoteMemberPeer(identity.hostId);
+      return {
+        threadId: hostThreadIdSchema.parse(identity.threadId),
+        hostId: verifiedHostId,
+      };
+    }
+    if (hostId !== undefined) {
+      this.requireOnlineRemoteMemberPeer(hostId);
+      return { threadId, hostId };
+    }
+    return { threadId };
+  }
+
   private resolveTarget(roomId: string): {
     readonly peer: RemoteGroupPeer | undefined;
     readonly nativeRoomId: string;
@@ -361,21 +629,41 @@ export class WebGroups {
       const localResult = groupsListResultSchema.parse(
         await this.host.request(GROUPS_LIST_METHOD, {}),
       );
+      const projectedLocalRooms = localResult.rooms.map((room) => this.projectLocalMixedRoom(room));
+      this.replaceScopeRoomVisibility(
+        projectedLocalRooms,
+        (roomId) => !roomId.startsWith(REMOTE_GROUP_PREFIX),
+      );
       const onlinePeers = (this.remotePeers?.peers() ?? []).filter((peer) => peer.online);
-      if (onlinePeers.length === 0) return localResult;
+      const onlineHostIds = new Set(onlinePeers.map((peer) => peer.hostId));
+      for (const roomId of [...this.roomVisibilityCache.keys()]) {
+        if (!roomId.startsWith(REMOTE_GROUP_PREFIX)) continue;
+        const hostId = remoteGroupRoomIdentity(roomId)?.hostId;
+        if (hostId === undefined || !onlineHostIds.has(hostId)) {
+          this.roomVisibilityCache.delete(roomId);
+        }
+      }
+      if (onlinePeers.length === 0) return { ...localResult, rooms: projectedLocalRooms };
       const failedHostIds: string[] = [];
       const remoteBatches = await Promise.all(
         onlinePeers.map(async (peer) => {
           try {
             const parsed = groupsListResultSchema.parse(await this.requestRemoteGroupsList(peer));
-            return parsed.rooms.map((room) => projectRemoteRoom(peer, room));
+            const projected = parsed.rooms.map((room) => projectRemoteRoom(peer, room));
+            this.replaceScopeRoomVisibility(
+              projected,
+              (roomId) =>
+                roomId.startsWith(REMOTE_GROUP_PREFIX) &&
+                remoteGroupRoomIdentity(roomId)?.hostId === peer.hostId,
+            );
+            return projected;
           } catch {
             failedHostIds.push(peer.hostId);
             return [] as GroupRoom[];
           }
         }),
       );
-      const rooms = [...localResult.rooms, ...remoteBatches.flat()].sort(
+      const rooms = [...projectedLocalRooms, ...remoteBatches.flat()].sort(
         (a, b) => roomUpdatedAtMs(b) - roomUpdatedAtMs(a),
       );
       return failedHostIds.length > 0 ? { rooms, failedHostIds } : { rooms };
@@ -389,9 +677,21 @@ export class WebGroups {
         roomId: nativeRoomId,
       });
       const result = groupsGetResultSchema.parse(raw);
-      if (peer === undefined) return result;
+      if (peer === undefined) {
+        const projectedRoom = result.room === null ? null : this.projectLocalMixedRoom(result.room);
+        if (projectedRoom !== null) this.recordRoomVisibility(projectedRoom);
+        else this.roomVisibilityCache.delete(parsed.roomId);
+        return {
+          room: projectedRoom,
+          messages: result.messages.map((message) => this.projectLocalMixedMessage(message)),
+          hasMore: result.hasMore,
+        };
+      }
+      const projectedRoom = result.room === null ? null : projectRemoteRoom(peer, result.room);
+      if (projectedRoom !== null) this.recordRoomVisibility(projectedRoom);
+      else this.roomVisibilityCache.delete(parsed.roomId);
       return {
-        room: result.room === null ? null : projectRemoteRoom(peer, result.room),
+        room: projectedRoom,
         messages: result.messages.map((message) => projectRemoteMessage(peer.hostId, message)),
         hasMore: result.hasMore,
       };
@@ -399,12 +699,18 @@ export class WebGroups {
 
     rpc.register(GROUPS_CREATE_METHOD, async (args) => {
       const parsed = parseOrThrow(groupsCreateParamsSchema, args);
+      const unwrapped = {
+        ...parsed,
+        members: parsed.members.map((member) => this.unwrapLocalMemberInput(member)),
+      };
       const watermark = this.captureRealtimeWatermark();
       const value = groupsCreateResultSchema.parse(
-        await this.host.request(GROUPS_CREATE_METHOD, parsed as Record<string, unknown>),
+        await this.host.request(GROUPS_CREATE_METHOD, unwrapped as Record<string, unknown>),
       );
-      this.emitChangedAfterWrite(value.room.roomId, watermark, this.unsubscribe !== undefined);
-      return value;
+      const projected = { room: this.projectLocalMixedRoom(value.room) };
+      this.recordRoomVisibility(projected.room);
+      this.emitChangedAfterWrite(projected.room.roomId, watermark, this.unsubscribe !== undefined);
+      return projected;
     });
 
     rpc.register(GROUPS_UPDATE_METHOD, async (args) => {
@@ -433,7 +739,9 @@ export class WebGroups {
       });
       const result = groupsUpdateResultSchema.parse(raw);
       const projected =
-        peer === undefined ? result : { room: projectRemoteRoom(peer, result.room) };
+        peer === undefined
+          ? { room: this.projectLocalMixedRoom(result.room) }
+          : { room: projectRemoteRoom(peer, result.room) };
       this.emitChangedAfterWrite(
         projected.room.roomId,
         watermark,
@@ -464,7 +772,50 @@ export class WebGroups {
       }
       const projected =
         peer === undefined
-          ? result
+          ? {
+              room: this.projectLocalMixedRoom(result.room),
+              clearedPendingMemberIds: result.clearedPendingMemberIds,
+            }
+          : {
+              room: projectRemoteRoom(peer, result.room),
+              clearedPendingMemberIds: result.clearedPendingMemberIds,
+            };
+      this.emitChangedAfterWrite(
+        projected.room.roomId,
+        watermark,
+        peer === undefined ? this.unsubscribe !== undefined : this.unsubscribeRemote !== undefined,
+      );
+      return projected;
+    });
+
+    rpc.register(GROUPS_CANCEL_WAKE_METHOD, async (args) => {
+      const parsed = parseOrThrow(groupsCancelWakeParamsSchema, args);
+      const { peer, nativeRoomId } = this.resolveTarget(parsed.roomId);
+      const targetHost = peer?.host ?? this.host;
+      const watermark = this.captureRealtimeWatermark(parsed.roomId);
+      let result: z.infer<typeof groupsCancelWakeResultSchema>;
+      try {
+        const raw = await targetHost.request(GROUPS_CANCEL_WAKE_METHOD, {
+          roomId: nativeRoomId,
+          ...(parsed.memberId !== undefined ? { memberId: parsed.memberId } : {}),
+          ...(parsed.memberIds !== undefined ? { memberIds: parsed.memberIds } : {}),
+        });
+        result = groupsCancelWakeResultSchema.parse(raw);
+      } catch (error) {
+        if (!isUnsupportedGroupMethodError(error)) throw error;
+        throw new RpcError(
+          "groups/unsupported",
+          peer !== undefined
+            ? "Remote peer does not support cancelling queued wakes; update the remote host."
+            : "Local host does not support cancelling queued wakes; update codexhost.",
+        );
+      }
+      const projected =
+        peer === undefined
+          ? {
+              room: this.projectLocalMixedRoom(result.room),
+              clearedPendingMemberIds: result.clearedPendingMemberIds,
+            }
           : {
               room: projectRemoteRoom(peer, result.room),
               clearedPendingMemberIds: result.clearedPendingMemberIds,
@@ -485,6 +836,7 @@ export class WebGroups {
         roomId: nativeRoomId,
       });
       const result = groupsDeleteResultSchema.parse(raw);
+      this.roomVisibilityCache.delete(parsed.roomId);
       this.emitChangedAfterWrite(
         parsed.roomId,
         watermark,
@@ -497,17 +849,32 @@ export class WebGroups {
       const parsed = parseOrThrow(groupsAddMemberParamsSchema, args);
       const { peer, nativeRoomId } = this.resolveTarget(parsed.roomId);
       let memberInput = parsed.member;
-      if (peer !== undefined && memberInput.kind === "existing") {
-        const identity = remoteSessionIdentity(memberInput.threadId);
-        if (identity !== undefined) {
-          if (identity.hostId !== peer.hostId) {
-            throw new RpcError(
-              "groups/invalid",
-              "Existing member thread must belong to the same remote peer.",
-            );
-          }
-          memberInput = { ...memberInput, threadId: hostThreadIdSchema.parse(identity.threadId) };
+      if (peer !== undefined) {
+        if (memberInput.hostId !== undefined && memberInput.hostId !== peer.hostId) {
+          throw new RpcError(
+            "groups/invalid",
+            "Member in a remote group room must belong to the same remote peer.",
+          );
         }
+        if (memberInput.kind === "existing") {
+          const identity = remoteSessionIdentity(memberInput.threadId);
+          if (identity !== undefined) {
+            if (identity.hostId !== peer.hostId) {
+              throw new RpcError(
+                "groups/invalid",
+                "Existing member thread must belong to the same remote peer.",
+              );
+            }
+            memberInput = { ...memberInput, threadId: hostThreadIdSchema.parse(identity.threadId) };
+          }
+        }
+        // Strip hostId before forwarding to remote room owner for older peer compatibility.
+        if (memberInput.hostId !== undefined) {
+          const { hostId: _stripped, ...rest } = memberInput;
+          memberInput = rest;
+        }
+      } else {
+        memberInput = this.unwrapLocalMemberInput(memberInput);
       }
       const watermark = this.captureRealtimeWatermark(parsed.roomId);
       const raw = await (peer?.host ?? this.host).request(GROUPS_ADD_MEMBER_METHOD, {
@@ -517,11 +884,15 @@ export class WebGroups {
       const result = groupsAddMemberResultSchema.parse(raw);
       const projected =
         peer === undefined
-          ? result
+          ? {
+              room: this.projectLocalMixedRoom(result.room),
+              member: this.projectLocalMixedMember(result.member),
+            }
           : {
               room: projectRemoteRoom(peer, result.room),
               member: projectRemoteMember(peer.hostId, result.member),
             };
+      this.recordRoomVisibility(projected.room);
       this.emitChangedAfterWrite(
         projected.room.roomId,
         watermark,
@@ -551,11 +922,15 @@ export class WebGroups {
       const result = groupsUpdateMemberResultSchema.parse(raw);
       const projected =
         peer === undefined
-          ? result
+          ? {
+              room: this.projectLocalMixedRoom(result.room),
+              member: this.projectLocalMixedMember(result.member),
+            }
           : {
               room: projectRemoteRoom(peer, result.room),
               member: projectRemoteMember(peer.hostId, result.member),
             };
+      this.recordRoomVisibility(projected.room);
       this.emitChangedAfterWrite(
         projected.room.roomId,
         watermark,
@@ -574,7 +949,10 @@ export class WebGroups {
       });
       const result = groupsRemoveMemberResultSchema.parse(raw);
       const projected =
-        peer === undefined ? result : { room: projectRemoteRoom(peer, result.room) };
+        peer === undefined
+          ? { room: this.projectLocalMixedRoom(result.room) }
+          : { room: projectRemoteRoom(peer, result.room) };
+      this.recordRoomVisibility(projected.room);
       this.emitChangedAfterWrite(
         projected.room.roomId,
         watermark,
@@ -587,7 +965,14 @@ export class WebGroups {
       const parsed = parseOrThrow(groupsRebindMemberParamsSchema, args);
       const { peer, nativeRoomId } = this.resolveTarget(parsed.roomId);
       let nativeThreadId = parsed.threadId;
+      let targetHostId = parsed.hostId;
       if (peer !== undefined) {
+        if (targetHostId !== undefined && targetHostId !== peer.hostId) {
+          throw new RpcError(
+            "groups/invalid",
+            "Replacement member thread must belong to the same remote peer.",
+          );
+        }
         const identity = remoteSessionIdentity(parsed.threadId);
         if (identity !== undefined) {
           if (identity.hostId !== peer.hostId) {
@@ -598,25 +983,117 @@ export class WebGroups {
           }
           nativeThreadId = hostThreadIdSchema.parse(identity.threadId);
         }
+        targetHostId = undefined;
+      } else {
+        const unwrapped = this.unwrapLocalRebindTarget(parsed.threadId, parsed.hostId);
+        nativeThreadId = unwrapped.threadId;
+        targetHostId = unwrapped.hostId;
       }
       const watermark = this.captureRealtimeWatermark(parsed.roomId);
+      const { hostId: _ignoredHost, ...baseParams } = parsed;
       const raw = await (peer?.host ?? this.host).request(GROUPS_REBIND_MEMBER_METHOD, {
-        ...parsed,
+        ...baseParams,
         roomId: nativeRoomId,
         threadId: nativeThreadId,
+        ...(targetHostId !== undefined ? { hostId: targetHostId } : {}),
       });
       const result = groupsRebindMemberResultSchema.parse(raw);
       const projected =
         peer === undefined
-          ? result
+          ? {
+              ...result,
+              room: this.projectLocalMixedRoom(result.room),
+              member: this.projectLocalMixedMember(result.member),
+              previousThreadId:
+                result.previousHostId !== undefined
+                  ? hostThreadIdSchema.parse(
+                      remoteSessionId(result.previousHostId, result.previousThreadId),
+                    )
+                  : result.previousThreadId,
+            }
           : {
               ...result,
               room: projectRemoteRoom(peer, result.room),
               member: projectRemoteMember(peer.hostId, result.member),
-              previousThreadId: hostThreadIdSchema.parse(
-                remoteSessionId(peer.hostId, result.previousThreadId),
+              previousThreadId: projectRemoteOwnedThreadId(
+                peer.hostId,
+                result.previousHostId,
+                result.previousThreadId,
               ),
             };
+      this.recordRoomVisibility(projected.room);
+      this.emitChangedAfterWrite(
+        projected.room.roomId,
+        watermark,
+        peer === undefined ? this.unsubscribe !== undefined : this.unsubscribeRemote !== undefined,
+      );
+      return projected;
+    });
+
+    rpc.register(GROUPS_RESET_MEMBER_METHOD, async (args) => {
+      const parsed = parseOrThrow(groupsResetMemberParamsSchema, args);
+      const { peer, nativeRoomId } = this.resolveTarget(parsed.roomId);
+      const watermark = this.captureRealtimeWatermark(parsed.roomId);
+      let result: GroupsResetMemberResult;
+      try {
+        const raw = await (peer?.host ?? this.host).request(GROUPS_RESET_MEMBER_METHOD, {
+          ...parsed,
+          roomId: nativeRoomId,
+        });
+        result = groupsResetMemberResultSchema.parse(raw);
+      } catch (error) {
+        throw unsupportedResetError(error, peer);
+      }
+      const projected =
+        peer === undefined
+          ? {
+              ...result,
+              room: this.projectLocalMixedRoom(result.room),
+              member: this.projectLocalMixedMember(result.member),
+              previousThreadId:
+                result.member.hostId !== undefined
+                  ? hostThreadIdSchema.parse(
+                      remoteSessionId(result.member.hostId, result.previousThreadId),
+                    )
+                  : result.previousThreadId,
+            }
+          : {
+              ...result,
+              room: projectRemoteRoom(peer, result.room),
+              member: projectRemoteMember(peer.hostId, result.member),
+              previousThreadId: projectRemoteOwnedThreadId(
+                peer.hostId,
+                result.member.hostId,
+                result.previousThreadId,
+              ),
+            };
+      this.recordRoomVisibility(projected.room);
+      this.emitChangedAfterWrite(
+        projected.room.roomId,
+        watermark,
+        peer === undefined ? this.unsubscribe !== undefined : this.unsubscribeRemote !== undefined,
+      );
+      return projected;
+    });
+
+    rpc.register(GROUPS_RESET_MEMBERS_METHOD, async (args) => {
+      const parsed = parseOrThrow(groupsResetMembersParamsSchema, args);
+      const { peer, nativeRoomId } = this.resolveTarget(parsed.roomId);
+      const watermark = this.captureRealtimeWatermark(parsed.roomId);
+      let result: GroupsResetMembersResult;
+      try {
+        const raw = await (peer?.host ?? this.host).request(GROUPS_RESET_MEMBERS_METHOD, {
+          roomId: nativeRoomId,
+        });
+        result = groupsResetMembersResultSchema.parse(raw);
+      } catch (error) {
+        throw unsupportedResetError(error, peer);
+      }
+      const projected =
+        peer === undefined
+          ? { ...result, room: this.projectLocalMixedRoom(result.room) }
+          : { ...result, room: projectRemoteRoom(peer, result.room) };
+      this.recordRoomVisibility(projected.room);
       this.emitChangedAfterWrite(
         projected.room.roomId,
         watermark,
@@ -636,7 +1113,11 @@ export class WebGroups {
       const result = groupsPostMessageResultSchema.parse(raw);
       const projected =
         peer === undefined
-          ? result
+          ? {
+              room: this.projectLocalMixedRoom(result.room),
+              message: this.projectLocalMixedMessage(result.message),
+              awakenedMemberIds: result.awakenedMemberIds,
+            }
           : {
               room: projectRemoteRoom(peer, result.room),
               message: projectRemoteMessage(peer.hostId, result.message),
@@ -658,7 +1139,12 @@ export class WebGroups {
         roomId: nativeRoomId,
       });
       const result = groupsReadMessagesResultSchema.parse(raw);
-      if (peer === undefined) return result;
+      if (peer === undefined) {
+        return {
+          ...result,
+          messages: result.messages.map((message) => this.projectLocalMixedMessage(message)),
+        };
+      }
       return {
         roomId: parsed.roomId,
         messages: result.messages.map((message) => projectRemoteMessage(peer.hostId, message)),
@@ -703,7 +1189,10 @@ export class WebGroups {
       const result = groupsUpdateMemoryResultSchema.parse(raw);
       const projected =
         peer === undefined
-          ? result
+          ? {
+              ...result,
+              room: this.projectLocalMixedRoom(result.room),
+            }
           : {
               ...result,
               room: projectRemoteRoom(peer, result.room),
@@ -718,6 +1207,50 @@ export class WebGroups {
 
     rpc.register(GROUPS_INSPECT_CWD_METHOD, async (args) => {
       const parsed = parseOrThrow(groupsInspectCwdParamsSchema, args);
+      if (parsed.hostId !== undefined && parsed.hostId !== "local") {
+        const peer = this.remotePeers?.peer(parsed.hostId);
+        if (!peer || !peer.online) {
+          throw new RpcError("remote/offline", "Remote peer is offline.");
+        }
+        const parsedRoom =
+          parsed.roomId !== undefined && parsed.roomId.startsWith(REMOTE_GROUP_PREFIX)
+            ? remoteGroupRoomIdentity(parsed.roomId)
+            : undefined;
+        const matchingNativeRoomId =
+          parsedRoom !== undefined && parsedRoom.hostId === parsed.hostId
+            ? parsedRoom.roomId
+            : undefined;
+        try {
+          const raw = await peer.host.request(GROUPS_INSPECT_CWD_METHOD, {
+            cwd: parsed.cwd,
+            ...(matchingNativeRoomId !== undefined ? { roomId: matchingNativeRoomId } : {}),
+          });
+          return groupsInspectCwdResultSchema.parse(raw);
+        } catch (error) {
+          if (isUnsupportedGroupMethodError(error)) {
+            return {
+              cwd: parsed.cwd,
+              isGitRepo: false,
+              hasCommits: false,
+              hasHeadCommit: false,
+              autoInitGitSupported: false,
+            };
+          }
+          throw error;
+        }
+      }
+      if (parsed.hostId === "local") {
+        const localRoomId =
+          parsed.roomId !== undefined && !parsed.roomId.startsWith(REMOTE_GROUP_PREFIX)
+            ? parsed.roomId
+            : undefined;
+        return groupsInspectCwdResultSchema.parse(
+          await this.host.request(GROUPS_INSPECT_CWD_METHOD, {
+            cwd: parsed.cwd,
+            ...(localRoomId !== undefined ? { roomId: localRoomId } : {}),
+          }),
+        );
+      }
       const target = parsed.roomId !== undefined ? this.resolveTarget(parsed.roomId) : undefined;
       const raw = await (target?.peer?.host ?? this.host).request(GROUPS_INSPECT_CWD_METHOD, {
         cwd: parsed.cwd,
@@ -826,7 +1359,20 @@ export class WebGroups {
           members,
         });
       }
-      if (peer === undefined) return result;
+      if (peer === undefined) {
+        return {
+          ...result,
+          members: result.members.map((snapshot) =>
+            snapshot.hostId !== undefined
+              ? projectRemoteMemberConfigSnapshot(
+                  snapshot.hostId,
+                  snapshot,
+                  this.resolveMemberHostMeta(snapshot.hostId),
+                )
+              : snapshot,
+          ),
+        };
+      }
       return {
         roomId: parsed.roomId,
         members: result.members.map((snapshot) =>
@@ -866,6 +1412,17 @@ export class WebGroups {
         if (!member) {
           throw new RpcError("groups/not-found", "Group member not found.");
         }
+        let previousModel: HarnessModelRef | undefined;
+        if (parsed.model !== undefined && parsed.thinkingOptionId !== undefined) {
+          try {
+            const inspected = threadInspectionSchema.parse(
+              await targetHost.request("codexhost/thread/inspect", { threadId: member.threadId }),
+            );
+            previousModel = inspected.effectiveModel;
+          } catch {
+            previousModel = undefined;
+          }
+        }
         let configuration: HarnessConfigurationState = {};
         if (parsed.model !== undefined) {
           configuration = mergeMemberConfigurationState(
@@ -878,8 +1435,19 @@ export class WebGroups {
             ),
           );
         }
+        const switchedModel =
+          parsed.model !== undefined &&
+          previousModel !== undefined &&
+          !sameHarnessModelRef(previousModel, parsed.model);
+        const modelRejectsThinking =
+          switchedModel &&
+          configuration.availableThinkingOptions !== undefined &&
+          !configuration.availableThinkingOptions.some(
+            (option) => option.id === parsed.thinkingOptionId,
+          );
         if (
           parsed.thinkingOptionId !== undefined &&
+          !modelRejectsThinking &&
           (parsed.model === undefined ||
             parsed.thinkingOptionId !== configuration.effectiveThinkingOptionId)
         ) {
@@ -911,11 +1479,195 @@ export class WebGroups {
           configuration,
         });
       }
-      if (peer === undefined) return result;
+      if (peer === undefined) {
+        if (result.hostId === undefined) return result;
+        return {
+          ...result,
+          threadId: hostThreadIdSchema.parse(remoteSessionId(result.hostId, result.threadId)),
+        };
+      }
       return {
         ...result,
         roomId: parsed.roomId,
-        threadId: hostThreadIdSchema.parse(remoteSessionId(peer.hostId, result.threadId)),
+        threadId: projectRemoteOwnedThreadId(peer.hostId, result.hostId, result.threadId),
+      };
+    });
+
+    rpc.register(GROUPS_INSPECT_USAGE_METHOD, async (args) => {
+      const parsed = parseOrThrow(groupsInspectUsageParamsSchema, args);
+      const { peer, nativeRoomId } = this.resolveTarget(parsed.roomId);
+      const targetHost = peer?.host ?? this.host;
+      let result: z.infer<typeof groupsInspectUsageResultSchema>;
+      try {
+        const raw = await targetHost.request(GROUPS_INSPECT_USAGE_METHOD, {
+          roomId: nativeRoomId,
+          ...(parsed.memberId !== undefined ? { memberId: parsed.memberId } : {}),
+        });
+        result = groupsInspectUsageResultSchema.parse(raw);
+      } catch (error) {
+        if (!isUnsupportedGroupMethodError(error)) throw error;
+        const loaded = groupsGetResultSchema.parse(
+          await targetHost.request(GROUPS_GET_METHOD, { roomId: nativeRoomId, limit: 1 }),
+        );
+        if (loaded.room === null) {
+          throw new RpcError("groups/not-found", "Group room not found.");
+        }
+        const activeMembers = loaded.room.members.filter((member) => member.status !== "removed");
+        const targets =
+          parsed.memberId !== undefined
+            ? activeMembers.filter((member) => member.memberId === parsed.memberId)
+            : activeMembers;
+        if (parsed.memberId !== undefined && targets.length === 0) {
+          throw new RpcError("groups/not-found", "Group member not found.");
+        }
+        const members = await Promise.all(
+          targets.map(async (member): Promise<GroupMemberUsageSnapshot> => {
+            const [usageResult, commandsResult] = await Promise.allSettled([
+              targetHost.request("codexhost/thread/usage/inspect", { threadId: member.threadId }),
+              member.harnessId === "codex"
+                ? Promise.resolve(null)
+                : targetHost.request("codexhost/thread/commands/inspect", {
+                    threadId: member.threadId,
+                  }),
+            ]);
+            if (usageResult.status === "rejected") {
+              return {
+                memberId: member.memberId,
+                threadId: member.threadId,
+                ...(member.hostId !== undefined ? { hostId: member.hostId } : {}),
+                harnessId: member.harnessId,
+                usage: null,
+                error:
+                  usageResult.reason instanceof Error
+                    ? usageResult.reason.message
+                    : String(usageResult.reason),
+              };
+            }
+            const inspectedUsage = threadUsageInspectionSchema.parse(usageResult.value);
+            let compactSupported: boolean | undefined;
+            if (member.harnessId === "codex") {
+              compactSupported = true;
+            } else if (commandsResult.status === "fulfilled" && commandsResult.value !== null) {
+              const catalog = harnessCommandCatalogSchema.safeParse(commandsResult.value);
+              if (catalog.success) {
+                const hasCompact = catalog.data.commands.some(
+                  (command) =>
+                    command.invocation === "/compact" || command.invocation === "/compress",
+                );
+                if (hasCompact) {
+                  compactSupported = true;
+                } else if (catalog.data.source !== "static") {
+                  compactSupported = false;
+                }
+              }
+            }
+            return {
+              memberId: member.memberId,
+              threadId: member.threadId,
+              ...(member.hostId !== undefined ? { hostId: member.hostId } : {}),
+              harnessId: member.harnessId,
+              usage: inspectedUsage.usage,
+              ...(compactSupported !== undefined ? { compactSupported } : {}),
+            };
+          }),
+        );
+        result = groupsInspectUsageResultSchema.parse({ roomId: nativeRoomId, members });
+      }
+      if (peer === undefined) {
+        return {
+          ...result,
+          members: result.members.map((snapshot) =>
+            snapshot.hostId === undefined
+              ? snapshot
+              : {
+                  ...snapshot,
+                  threadId: hostThreadIdSchema.parse(
+                    remoteSessionId(snapshot.hostId, snapshot.threadId),
+                  ),
+                  remote: this.resolveMemberHostMeta(snapshot.hostId),
+                },
+          ),
+        };
+      }
+      return {
+        roomId: parsed.roomId,
+        members: result.members.map((snapshot) =>
+          projectRemoteMemberUsageSnapshot(peer.hostId, snapshot),
+        ),
+      };
+    });
+
+    rpc.register(GROUPS_COMPACT_MEMBER_METHOD, async (args) => {
+      const parsed = parseOrThrow(groupsCompactMemberParamsSchema, args);
+      const { peer, nativeRoomId } = this.resolveTarget(parsed.roomId);
+      const targetHost = peer?.host ?? this.host;
+      let result: z.infer<typeof groupsCompactMemberResultSchema>;
+      try {
+        const raw = await targetHost.request(GROUPS_COMPACT_MEMBER_METHOD, {
+          roomId: nativeRoomId,
+          memberId: parsed.memberId,
+        });
+        result = groupsCompactMemberResultSchema.parse(raw);
+      } catch (error) {
+        if (!isUnsupportedGroupMethodError(error)) throw error;
+        const loaded = groupsGetResultSchema.parse(
+          await targetHost.request(GROUPS_GET_METHOD, { roomId: nativeRoomId, limit: 1 }),
+        );
+        if (loaded.room === null) {
+          throw new RpcError("groups/not-found", "Group room not found.");
+        }
+        const member = loaded.room.members.find(
+          (entry) => entry.memberId === parsed.memberId && entry.status !== "removed",
+        );
+        if (!member) {
+          throw new RpcError("groups/not-found", "Group member not found.");
+        }
+        let commandId: string | undefined = member.harnessId === "codex" ? "compact" : undefined;
+        if (commandId === undefined) {
+          const catalog = harnessCommandCatalogSchema.safeParse(
+            await targetHost.request("codexhost/thread/commands/inspect", {
+              threadId: member.threadId,
+            }),
+          );
+          commandId = catalog.success
+            ? catalog.data.commands.find(
+                (command) =>
+                  command.invocation === "/compact" || command.invocation === "/compress",
+              )?.id
+            : undefined;
+          if (!commandId) {
+            throw new RpcError(
+              "groups/unsupported",
+              "This Harness does not support context compaction.",
+            );
+          }
+        }
+        const execResult = threadCommandExecuteResultSchema.parse(
+          await targetHost.request("codexhost/thread/command/execute", {
+            threadId: member.threadId,
+            commandId,
+          }),
+        );
+        result = groupsCompactMemberResultSchema.parse({
+          roomId: nativeRoomId,
+          memberId: member.memberId,
+          threadId: member.threadId,
+          ...(member.hostId !== undefined ? { hostId: member.hostId } : {}),
+          accepted: execResult.accepted,
+          ...(execResult.turnId !== undefined ? { turnId: execResult.turnId } : {}),
+        });
+      }
+      if (peer === undefined) {
+        if (result.hostId === undefined) return result;
+        return {
+          ...result,
+          threadId: hostThreadIdSchema.parse(remoteSessionId(result.hostId, result.threadId)),
+        };
+      }
+      return {
+        ...result,
+        roomId: parsed.roomId,
+        threadId: projectRemoteOwnedThreadId(peer.hostId, result.hostId, result.threadId),
       };
     });
   }

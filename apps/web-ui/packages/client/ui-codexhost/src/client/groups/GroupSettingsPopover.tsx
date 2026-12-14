@@ -4,10 +4,10 @@ import clsx from "clsx";
 import {
   MAX_GROUP_AGENT_HOPS,
   resolveGroupMaxAgentHops,
-  type GroupMember,
-  type GroupRoom,
-} from "@codexhost/shared-contracts";
+} from "@codexhost/shared-contracts/group-chat";
+import type { GroupMember, GroupRoom } from "@codexhost/shared-contracts";
 import type { SessionListState } from "@deepseek-ai/dsh-api-session-controller/client";
+import type { WorkspaceSnapshot } from "@deepseek-ai/dsh-api-workspace-controller/client";
 import type { SessionStatusSnapshot } from "@deepseek-ai/dsh-client-ui-session/client";
 import type { TranslateNS } from "@deepseek-ai/dsh-client-ui-slots";
 import {
@@ -16,15 +16,17 @@ import {
   IconPinFillRegular,
   IconPinOutlineRegular,
   IconPlusOutlineRegular,
+  IconRefreshOutlineRegular,
   IconTrashOutlineRegular,
   IconWarningOutlineRegular,
   Menu,
   PortalContainerProvider,
   SegmentedTabs,
   Switch,
+  Tooltip,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import { SelectField } from "../SelectField.tsx";
-import { parseGroupMaxAgentHopsInput } from "./derive.ts";
+import { parseGroupMaxAgentHopsInput, type RemotePeerSummaryLike } from "./derive.ts";
 import { GroupMemberManagement } from "./GroupMemberManagement.tsx";
 import { useImeGuard } from "./ime-guard.ts";
 import { getRoomMemberConfigCache } from "./member-config-cache.ts";
@@ -52,14 +54,21 @@ export interface GroupSettingsPopoverProps {
   readonly onSelectLeader: (nextLeaderId: string | null) => void;
   readonly sessionList: SessionListState;
   readonly sessionStatuses: SessionStatusSnapshot;
+  readonly workspacesSnapshot?: Pick<WorkspaceSnapshot, "items"> | undefined;
+  readonly peersByHostId?: ReadonlyMap<string, RemotePeerSummaryLike> | undefined;
+  readonly reconnectingPeerIds?: ReadonlySet<string> | undefined;
+  readonly onReconnectPeer?: ((peerId: string) => Promise<void>) | undefined;
   readonly groupStore: GroupStore;
   readonly harnessLabelOf: (harnessId: string) => string;
   readonly memberSidebarVisibilitySupported: boolean;
   readonly canAddMembers: boolean;
+  readonly addMemberDisabled?: boolean | undefined;
+  readonly addMemberDisabledReason?: string | undefined;
   readonly onOpenAddMember: () => void;
   readonly onJumpMemberThread: (member: GroupMember) => void;
   readonly onRequestRemoveMember: (member: GroupMember) => void;
   readonly onRequestDeleteRoom: () => void;
+  readonly onRequestResetAllMembers: () => void;
   readonly onNotify: (message: string) => void;
   readonly onClose: () => void;
   readonly t: TranslateNS<"codexhostGroups">;
@@ -76,14 +85,21 @@ export function GroupSettingsPopover({
   onSelectLeader,
   sessionList,
   sessionStatuses,
+  workspacesSnapshot,
+  peersByHostId,
+  reconnectingPeerIds,
+  onReconnectPeer,
   groupStore,
   harnessLabelOf,
   memberSidebarVisibilitySupported,
   canAddMembers,
+  addMemberDisabled = false,
+  addMemberDisabledReason,
   onOpenAddMember,
   onJumpMemberThread,
   onRequestRemoveMember,
   onRequestDeleteRoom,
+  onRequestResetAllMembers,
   onNotify,
   onClose,
   t,
@@ -694,20 +710,55 @@ export function GroupSettingsPopover({
                 <span className={css.membersCountText}>
                   {t("settings.members.countSummary", { count: String(members.length) })}
                 </span>
-                {canAddMembers && (
-                  <button
-                    type="button"
-                    className={css.addMemberBtn}
-                    data-group-members-add=""
-                    onClick={() => {
-                      handleClose();
-                      onOpenAddMember();
-                    }}
-                  >
-                    <IconPlusOutlineRegular size={12} />
-                    <span>{t("settings.members.add")}</span>
-                  </button>
-                )}
+                <div className={css.membersToolbarActions}>
+                  {members.some((member) => member.status !== "removed") && (
+                    <Tooltip
+                      label={addMemberDisabledReason ?? t("member.resetAll")}
+                      side="bottom"
+                      align="end"
+                      disabled={!addMemberDisabled || !addMemberDisabledReason}
+                    >
+                      <button
+                        type="button"
+                        className={css.resetMembersBtn}
+                        disabled={addMemberDisabled}
+                        onClick={() => {
+                          if (addMemberDisabled) return;
+                          handleClose();
+                          onRequestResetAllMembers();
+                        }}
+                      >
+                        <IconRefreshOutlineRegular size={12} />
+                        <span>{t("member.resetAll")}</span>
+                      </button>
+                    </Tooltip>
+                  )}
+                  {canAddMembers && (
+                    <Tooltip
+                      label={addMemberDisabledReason ?? t("settings.members.add")}
+                      side="bottom"
+                      align="end"
+                      disabled={!addMemberDisabled || !addMemberDisabledReason}
+                    >
+                      <span className={css.addMemberBtnWrap}>
+                        <button
+                          type="button"
+                          className={css.addMemberBtn}
+                          data-group-members-add=""
+                          disabled={addMemberDisabled}
+                          onClick={() => {
+                            if (addMemberDisabled) return;
+                            handleClose();
+                            onOpenAddMember();
+                          }}
+                        >
+                          <IconPlusOutlineRegular size={12} />
+                          <span>{t("settings.members.add")}</span>
+                        </button>
+                      </span>
+                    </Tooltip>
+                  )}
+                </div>
               </div>
 
               <div className={css.membersScrollBody}>
@@ -717,13 +768,20 @@ export function GroupSettingsPopover({
                   effectiveLeaderMemberId={effectiveLeaderMemberId}
                   sessionList={sessionList}
                   sessionStatuses={sessionStatuses}
+                  workspacesSnapshot={workspacesSnapshot}
+                  peersByHostId={peersByHostId}
+                  reconnectingPeerIds={reconnectingPeerIds}
+                  onReconnectPeer={onReconnectPeer}
                   groupStore={groupStore}
                   harnessLabelOf={harnessLabelOf}
                   active={open && activeTab === "members"}
                   hideHeader
                   memberSidebarVisibilitySupported={memberSidebarVisibilitySupported}
                   canAddMembers={canAddMembers}
+                  addMemberDisabled={addMemberDisabled}
+                  addMemberDisabledReason={addMemberDisabledReason}
                   onOpenAddMember={() => {
+                    if (addMemberDisabled) return;
                     handleClose();
                     onOpenAddMember();
                   }}

@@ -13,7 +13,8 @@ import {
   ROLES_LIKE_METHOD,
   ROLES_LIST_METHOD,
   ROLES_SAVE_METHOD,
-} from "@codexhost/shared-contracts";
+} from "@codexhost/shared-contracts/roles";
+import { isKnownHarnessDefaultModel } from "@codexhost/shared-contracts";
 import type { ModelCatalog, ModelProviderGroup } from "@deepseek-ai/dsh-api-remotes/client";
 import type {
   SessionId,
@@ -169,9 +170,15 @@ function buildModelCatalog(harnesses: readonly DesktopHarnessOption[]): ModelCat
       notInstalled.push({ id: item.id, name: item.name });
       continue;
     }
+    const defaultModel = item.models?.find((model) => model.isDefault);
+    const hasKnownDefault =
+      defaultModel !== undefined && isKnownHarnessDefaultModel(item.id, defaultModel.id);
     groups.push({
       id: item.id,
       name: item.name,
+      ...(hasKnownDefault
+        ? { defaultModelId: defaultModel.id, defaultModelLabel: defaultModel.label }
+        : {}),
       models: (item.models ?? []).map((model) => {
         const efforts = (model.thinkingOptions ?? []).map((option) => ({
           id: option.id,
@@ -182,6 +189,8 @@ function buildModelCatalog(harnesses: readonly DesktopHarnessOption[]): ModelCat
           id: model.id,
           name: model.label,
           ...(model.description !== undefined ? { description: model.description } : {}),
+          ...(model.fastModel !== undefined ? { fastModel: model.fastModel } : {}),
+          ...(model.ultrafastModel !== undefined ? { ultrafastModel: model.ultrafastModel } : {}),
           ...(efforts.length > 0
             ? {
                 reasoning: {
@@ -202,15 +211,24 @@ function buildModelCatalog(harnesses: readonly DesktopHarnessOption[]): ModelCat
 }
 
 export function resolveBuiltinRoleAvatarUrl(avatar: string): string {
+  if (avatar.startsWith("custom:")) {
+    const customMap = (
+      globalThis as { __codexhostCustomRoleAvatarsV1?: Readonly<Record<string, string>> }
+    ).__codexhostCustomRoleAvatarsV1;
+    return customMap?.[avatar] ?? "";
+  }
+  if (!avatar.startsWith("builtin:")) return "";
+  const id = avatar.slice("builtin:".length);
+  const sharedAvatars = (
+    globalThis as { __codexhostBuiltinRoleAvatarsV1?: Readonly<Record<string, string>> }
+  ).__codexhostBuiltinRoleAvatarsV1;
+  if (sharedAvatars?.[id]) return sharedAvatars[id];
   const rawBuiltinAvatars: unknown = __DESKTOP_BUILTIN_ROLE_AVATARS__;
   const builtinAvatars: Readonly<Record<string, string>> =
     typeof rawBuiltinAvatars === "object" && rawBuiltinAvatars !== null
       ? (rawBuiltinAvatars as Readonly<Record<string, string>>)
       : {};
-  if (avatar.startsWith("builtin:")) {
-    return builtinAvatars[avatar.slice("builtin:".length)] ?? "";
-  }
-  return "";
+  return builtinAvatars[id] ?? "";
 }
 
 export function createDesktopStores(

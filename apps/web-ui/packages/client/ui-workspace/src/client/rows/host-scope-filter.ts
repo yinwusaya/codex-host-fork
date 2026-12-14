@@ -3,6 +3,7 @@
  * workspace scope filter. Keeps storage parsing defensive and preserves saved
  * per-host workspace subsets when a remote host disconnects or disappears.
  */
+import { scopeRelayV2StorageKey } from "@deepseek-ai/dsh-client-store";
 import type { SessionId } from "@deepseek-ai/dsh-session/types";
 import type { WorkspaceView } from "@deepseek-ai/dsh-api-workspace-controller/client";
 
@@ -294,6 +295,41 @@ export function hostScopeIncludesLocalSessions(
   if (!localIncluded) return false;
   if (effective.perHost["local"]?.mode !== "selected") return true;
   return visibleWorkspaces.some((workspace) => workspace.remote === undefined);
+}
+
+/**
+ * Whether catalog pagination (`list.hasMore` / `list.loading`) can still yield
+ * sessions within the active host & workspace scope, covering both local paging
+ * and unloaded sessions on scoped remote hosts.
+ */
+export function hostScopeHasMoreSessions(
+  state: HostScopeFilterState,
+  workspaces: readonly WorkspaceView[],
+  visibleWorkspaces: readonly WorkspaceView[],
+  list: {
+    readonly hasMore?: boolean | undefined;
+    readonly byId: Readonly<Record<string, unknown>>;
+  },
+  options?: {
+    readonly archivedSessionIds?: ReadonlySet<string> | undefined;
+    readonly archivedFilter?: "default" | "show" | "only" | undefined;
+  },
+): boolean {
+  if (list.hasMore !== true) return false;
+  if (hostScopeIncludesLocalSessions(state, workspaces, visibleWorkspaces)) return true;
+  const archived = options?.archivedSessionIds;
+  const filter = options?.archivedFilter ?? "default";
+  return visibleWorkspaces.some(
+    (workspace) =>
+      workspace.remote !== undefined &&
+      workspace.sessionIds.some((id) => {
+        if (list.byId[id] !== undefined) return false;
+        const isArchived = archived?.has(id) === true;
+        if (filter === "show") return true;
+        if (filter === "only") return isArchived;
+        return !isArchived;
+      }),
+  );
 }
 
 /**
@@ -620,7 +656,9 @@ export function loadHostScopeFilter(
     const target =
       storage !== undefined ? storage : typeof window !== "undefined" ? window.localStorage : null;
     if (target === null) return resetHostScopeFilter();
-    return parseHostScopeFilter(target.getItem(HOST_SCOPE_FILTER_STORAGE_KEY));
+    return parseHostScopeFilter(
+      target.getItem(scopeRelayV2StorageKey(HOST_SCOPE_FILTER_STORAGE_KEY)),
+    );
   } catch {
     return resetHostScopeFilter();
   }
@@ -635,7 +673,7 @@ export function saveHostScopeFilter(
     const target =
       storage !== undefined ? storage : typeof window !== "undefined" ? window.localStorage : null;
     if (target === null) return;
-    target.setItem(HOST_SCOPE_FILTER_STORAGE_KEY, JSON.stringify(state));
+    target.setItem(scopeRelayV2StorageKey(HOST_SCOPE_FILTER_STORAGE_KEY), JSON.stringify(state));
   } catch {
     // Ignore storage quota or privacy-mode failures.
   }

@@ -6,6 +6,12 @@
  * separated while sharing a single React implementation.
  */
 import type {
+  ExtensionAutoStarGetParams,
+  ExtensionAutoStarSetParams,
+  ExtensionAutoStarState,
+  ExtensionStarBackfillResult,
+  ExtensionStarBackfillSetParams,
+  ExtensionStarBackfillState,
   HOST_EXTENSIONS_RPC,
   HostExtensionCatalogEntry,
   HostExtensionListItem,
@@ -98,6 +104,14 @@ export interface ExtensionsTransport {
     file: File,
     options?: ExtensionsUploadZipOptions,
   ): Promise<HostExtensionsRpcResult<typeof HOST_EXTENSIONS_RPC.install>>;
+  getAutoStar?(
+    params?: ExtensionAutoStarGetParams,
+    signal?: AbortSignal,
+  ): Promise<ExtensionAutoStarState>;
+  setAutoStar?(params: ExtensionAutoStarSetParams): Promise<ExtensionAutoStarState>;
+  /** One-time prompt to star repositories of plugins installed earlier. */
+  getStarBackfill?(signal?: AbortSignal): Promise<ExtensionStarBackfillState>;
+  setStarBackfill?(params: ExtensionStarBackfillSetParams): Promise<ExtensionStarBackfillResult>;
   classifyError(error: unknown): ExtensionsErrorKind;
   getCapabilities?(): ExtensionsTransportCapabilities;
 }
@@ -226,6 +240,10 @@ export const webExtensionsTransport: ExtensionsTransport = {
   settingsSet: (params) => hostExtensionsApi.settingsSet(params),
   backendInvoke: (params, signal) => hostExtensionsApi.backendInvoke(params, signal),
   uploadZip: (file, options) => hostExtensionsApi.uploadZip(file, options),
+  getAutoStar: (params, signal) => hostExtensionsApi.getAutoStar(params, signal),
+  setAutoStar: (params) => hostExtensionsApi.setAutoStar(params),
+  getStarBackfill: (signal) => hostExtensionsApi.getStarBackfill(signal),
+  setStarBackfill: (params) => hostExtensionsApi.setStarBackfill(params),
   classifyError: classifyDefaultExtensionError,
 };
 

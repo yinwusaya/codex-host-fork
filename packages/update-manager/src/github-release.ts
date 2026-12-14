@@ -8,6 +8,8 @@ import type { ArtifactSource } from "./artifact.js";
 import { parseReleaseAnnouncementMarkdown } from "./release-announcement.js";
 import { requireSemanticVersion } from "./status.js";
 
+export const OFFICIAL_GITHUB_REPO = "BytePioneer-AI/codex-host";
+export const OFFICIAL_CNB_REPO = "BytePioneer-AI/codex-host";
 export const CODEXHOST_LATEST_RELEASE_URL =
   "https://api.github.com/repos/BytePioneer-AI/codex-host/releases/latest";
 export const UPSTREAM_RELEASE_REPOSITORY = "BytePioneer-AI/codex-host";
@@ -25,10 +27,43 @@ export function requireReleaseRepository(value: unknown): string {
 export function latestReleaseUrl(repository = UPSTREAM_RELEASE_REPOSITORY): string {
   return `https://api.github.com/repos/${requireReleaseRepository(repository)}/releases/latest`;
 }
+export const CODEXHOST_CNB_LATEST_MANIFEST_URL =
+  "https://cnb.cool/BytePioneer-AI/codex-host/-/releases/latest/download/release-manifest.json";
 
+const REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
 const SHA256_DIGEST_PATTERN = /^sha256:([0-9a-f]{64})$/u;
-function downloadUrlPrefix(repository: string): string {
-  return `https://github.com/${requireReleaseRepository(repository)}/releases/download/`;
+const RELEASE_NOTES_URL_PATTERN =
+  /^https:\/\/github\.com\/BytePioneer-AI\/codex-host\/releases\/tag\/(v[0-9A-Za-z.+-]+)$/u;
+
+export function validateRepoSlug(repo: string, label = "repository"): string {
+  if (!REPO_SLUG_PATTERN.test(repo) || repo.includes("..")) {
+    throw new Error(`Invalid ${label} slug: ${repo}`);
+  }
+  return repo;
+}
+
+export function cnbLatestManifestUrl(cnbRepo: string = OFFICIAL_CNB_REPO): string {
+  const repo = validateRepoSlug(cnbRepo, "CNB repository");
+  return `https://cnb.cool/${repo}/-/releases/latest/download/release-manifest.json`;
+}
+
+export function cnbAssetDownloadUrl(cnbRepo: string, tagName: string, assetName: string): string {
+  const repo = validateRepoSlug(cnbRepo, "CNB repository");
+  return `https://cnb.cool/${repo}/-/releases/download/${tagName}/${assetName}`;
+}
+
+export function githubAssetDownloadUrl(
+  githubRepo: string,
+  tagName: string,
+  assetName: string,
+): string {
+  const repo = validateRepoSlug(githubRepo, "GitHub repository");
+  return `https://github.com/${repo}/releases/download/${tagName}/${assetName}`;
+}
+
+export function githubReleaseNotesUrl(githubRepo: string, tagName: string): string {
+  const repo = validateRepoSlug(githubRepo, "GitHub repository");
+  return `https://github.com/${repo}/releases/tag/${tagName}`;
 }
 
 export type ReleaseTarget =
@@ -36,9 +71,13 @@ export type ReleaseTarget =
 
 export interface CodexhostLatestRelease {
   version: string;
+  tagName?: string;
+  publishedAt?: string | null;
   releaseNotes: string | null;
   releaseNotesUrl: string | null;
   assets: readonly CodexhostReleaseAsset[];
+  /** Discovery source that produced this release when fetched via dual-source racing. */
+  discoverySource?: "github" | "cnb";
 }
 
 export interface CodexhostReleaseAsset {
@@ -46,6 +85,7 @@ export interface CodexhostReleaseAsset {
   size: number;
   digest: string | null;
   downloadUrl: string;
+  alternateDownloadUrls?: readonly string[];
 }
 
 export interface SelectedReleaseArtifact {
@@ -57,6 +97,7 @@ export interface GitHubReleaseFetchOptions {
   repository?: string;
   fetch?: typeof fetch;
   signal?: AbortSignal;
+  githubRepo?: string;
   etag?: string | null;
   cachedRelease?: CodexhostLatestRelease | null;
   onEtag?(etag: string | null): void;
@@ -77,7 +118,7 @@ function record(value: unknown, label: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function releaseAsset(value: unknown, repository: string): CodexhostReleaseAsset {
+function releaseAsset(value: unknown, downloadUrlPrefix: string): CodexhostReleaseAsset {
   const asset = record(value, "GitHub Release asset");
   if (
     typeof asset.name !== "string" ||
@@ -88,7 +129,7 @@ function releaseAsset(value: unknown, repository: string): CodexhostReleaseAsset
     (asset.size as number) > 2 * 1024 * 1024 * 1024 ||
     (asset.digest != null && typeof asset.digest !== "string") ||
     typeof asset.browser_download_url !== "string" ||
-    !asset.browser_download_url.startsWith(downloadUrlPrefix(repository))
+    !asset.browser_download_url.startsWith(downloadUrlPrefix)
   ) {
     throw new Error("GitHub Release asset is invalid");
   }
@@ -106,9 +147,14 @@ function releaseAsset(value: unknown, repository: string): CodexhostReleaseAsset
 
 export function parseLatestGitHubRelease(
   value: unknown,
-  repository = UPSTREAM_RELEASE_REPOSITORY,
+  options: string | { githubRepo?: string } = {},
 ): CodexhostLatestRelease {
-  requireReleaseRepository(repository);
+  if (typeof options === "string") options = { githubRepo: requireReleaseRepository(options) };
+  const githubRepo = validateRepoSlug(
+    options.githubRepo ?? OFFICIAL_GITHUB_REPO,
+    "GitHub repository",
+  );
+  const downloadUrlPrefix = `https://github.com/${githubRepo}/releases/download/`;
   const release = record(value, "GitHub latest Release");
   if (
     release.draft !== false ||
@@ -117,12 +163,14 @@ export function parseLatestGitHubRelease(
     !release.tag_name.startsWith("v") ||
     typeof release.html_url !== "string" ||
     (release.body != null && typeof release.body !== "string") ||
+    (release.published_at != null && typeof release.published_at !== "string") ||
     !Array.isArray(release.assets)
   ) {
     throw new Error("GitHub latest Release is invalid");
   }
   const version = requireSemanticVersion(release.tag_name.slice(1));
-  if (release.html_url !== `https://github.com/${repository}/releases/tag/${release.tag_name}`) {
+  const expectedNotesUrl = githubReleaseNotesUrl(githubRepo, release.tag_name);
+  if (release.html_url !== expectedNotesUrl) {
     throw new Error("GitHub Release notes URL does not match its tag");
   }
   const releaseNotes =
@@ -131,16 +179,23 @@ export function parseLatestGitHubRelease(
       : null;
   return Object.freeze({
     version,
+    tagName: release.tag_name,
+    publishedAt: typeof release.published_at === "string" ? release.published_at : null,
     releaseNotes,
     releaseNotesUrl: release.html_url,
-    assets: Object.freeze(release.assets.map((asset) => releaseAsset(asset, repository))),
+    assets: Object.freeze(release.assets.map((asset) => releaseAsset(asset, downloadUrlPrefix))),
   });
 }
 
 export async function fetchLatestGitHubReleaseConditional(
   options: GitHubReleaseFetchOptions = {},
 ): Promise<ConditionalGitHubReleaseResult> {
-  const response = await requestGitHubRelease(latestReleaseUrl(options.repository), options);
+  const githubRepo = validateRepoSlug(
+    options.repository ?? options.githubRepo ?? OFFICIAL_GITHUB_REPO,
+    "GitHub repository",
+  );
+  const latestUrl = `https://api.github.com/repos/${githubRepo}/releases/latest`;
+  const response = await requestGitHubRelease(latestUrl, options);
   const etag = response.headers.get("etag") ?? options.etag ?? null;
   if (response.status === 304) {
     options.onEtag?.(etag);
@@ -148,7 +203,7 @@ export async function fetchLatestGitHubReleaseConditional(
   }
   if (!response.ok)
     throw new Error(`GitHub latest Release request failed with HTTP ${response.status}`);
-  const release = parseLatestGitHubRelease(await response.json(), options.repository);
+  const release = parseLatestGitHubRelease(await response.json(), { githubRepo });
   options.onEtag?.(response.headers.get("etag"));
   return { status: "modified", release, etag: response.headers.get("etag") };
 }
@@ -224,6 +279,14 @@ function numericIdentifiers(value: string): [number, number, number] {
   return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0];
 }
 
+// Build metadata starts at the first "+" and the prerelease at the first "-" before it; both may
+// hold more hyphens, as in 1.2.3-rc-1+sha-abc.
+function prereleaseOf(version: string): string | undefined {
+  const withoutBuild = version.split("+", 1)[0] ?? "";
+  const dash = withoutBuild.indexOf("-");
+  return dash < 0 ? undefined : withoutBuild.slice(dash + 1);
+}
+
 export function compareSemanticVersions(leftValue: string, rightValue: string): number {
   const left = requireSemanticVersion(leftValue);
   const right = requireSemanticVersion(rightValue);
@@ -233,8 +296,8 @@ export function compareSemanticVersions(leftValue: string, rightValue: string): 
     const difference = (leftNumbers[index] ?? 0) - (rightNumbers[index] ?? 0);
     if (difference !== 0) return difference < 0 ? -1 : 1;
   }
-  const leftPrerelease = left.split("-", 2)[1]?.split("+")[0];
-  const rightPrerelease = right.split("-", 2)[1]?.split("+")[0];
+  const leftPrerelease = prereleaseOf(left);
+  const rightPrerelease = prereleaseOf(right);
   if (leftPrerelease === rightPrerelease) return 0;
   if (leftPrerelease === undefined) return 1;
   if (rightPrerelease === undefined) return -1;
@@ -268,10 +331,23 @@ export function expectedInstallerAssetName(version: string, target: ReleaseTarge
 export function selectInstallerReleaseArtifact(
   release: CodexhostLatestRelease,
   target: ReleaseTarget,
-  repository = UPSTREAM_RELEASE_REPOSITORY,
+  options: string | { githubRepo?: string; cnbRepo?: string | null } = {},
 ): SelectedReleaseArtifact {
+  if (typeof options === "string") options = { githubRepo: requireReleaseRepository(options) };
+  const githubRepo = validateRepoSlug(
+    options.githubRepo ?? OFFICIAL_GITHUB_REPO,
+    "GitHub repository",
+  );
+  const cnbRepo =
+    options.cnbRepo === null
+      ? null
+      : options.cnbRepo !== undefined
+        ? validateRepoSlug(options.cnbRepo, "CNB repository")
+        : githubRepo === OFFICIAL_GITHUB_REPO
+          ? OFFICIAL_CNB_REPO
+          : null;
   const name = expectedInstallerAssetName(release.version, target);
-  return selectReleaseArtifact(release, name, repository);
+  return selectReleaseArtifact(release, name, githubRepo, cnbRepo);
 }
 
 export function selectNpmReleaseArtifacts(
@@ -293,7 +369,8 @@ export function selectNpmReleaseArtifacts(
 function selectReleaseArtifact(
   release: CodexhostLatestRelease,
   name: string,
-  repository: string,
+  githubRepo: string,
+  cnbRepo: string | null = null,
 ): SelectedReleaseArtifact {
   const matches = release.assets.filter((asset) => asset.name === name);
   if (matches.length !== 1) throw new Error(`GitHub Release must contain exactly one ${name}`);
@@ -302,12 +379,30 @@ function selectReleaseArtifact(
   const digest = asset.digest === null ? null : SHA256_DIGEST_PATTERN.exec(asset.digest);
   const sha256 = digest?.[1];
   if (!sha256) throw new Error(`GitHub Release asset ${name} has no valid SHA-256 digest`);
-  const expectedUrl = `${downloadUrlPrefix(repository)}v${release.version}/${name}`;
-  if (asset.downloadUrl !== expectedUrl) {
+  const tagName = `v${release.version}`;
+  const allowedUrls = new Set<string>([githubAssetDownloadUrl(githubRepo, tagName, name)]);
+  if (cnbRepo !== null) {
+    allowedUrls.add(cnbAssetDownloadUrl(cnbRepo, tagName, name));
+  }
+  if (!allowedUrls.has(asset.downloadUrl)) {
     throw new Error(`GitHub Release asset ${name} has an unexpected download URL`);
+  }
+  const alternateUrls: string[] = [];
+  for (const alternate of asset.alternateDownloadUrls ?? []) {
+    if (!allowedUrls.has(alternate)) {
+      throw new Error(`GitHub Release asset ${name} has an unexpected alternate download URL`);
+    }
+    if (alternate !== asset.downloadUrl && !alternateUrls.includes(alternate)) {
+      alternateUrls.push(alternate);
+    }
   }
   return Object.freeze({
     name,
-    source: Object.freeze({ url: asset.downloadUrl, sha256, size: asset.size }),
+    source: Object.freeze({
+      url: asset.downloadUrl,
+      ...(alternateUrls.length > 0 ? { alternateUrls: Object.freeze(alternateUrls) } : {}),
+      sha256,
+      size: asset.size,
+    }),
   });
 }

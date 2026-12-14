@@ -136,6 +136,7 @@ describe("platform packagers", () => {
 
     expect(workflow).not.toContain("smoke-npm:");
     expect(workflow).not.toContain("npm view");
+    expect(workflow).not.toContain("relay-v2-binaries:");
     expect(workflow).toContain("publish-release:");
     const publishRelease = workflow.slice(workflow.indexOf("  publish-release:"));
     expect(publishRelease).toContain("gh release create");

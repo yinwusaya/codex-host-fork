@@ -4,6 +4,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import clsx from "clsx";
+import { resolveRemotePeerColor } from "@codexhost/shared-contracts/remote-peers";
 import {
   catalogModelForRef,
   harnessModelRefFromKey,
@@ -17,6 +18,7 @@ import {
   type HarnessThinkingOption,
 } from "@codexhost/shared-contracts";
 import type { SessionId, SessionListState } from "@deepseek-ai/dsh-api-session-controller/client";
+import type { WorkspaceSnapshot } from "@deepseek-ai/dsh-api-workspace-controller/client";
 import type { SessionStatusSnapshot } from "@deepseek-ai/dsh-client-ui-session/client";
 import type { TranslateNS } from "@deepseek-ai/dsh-client-ui-slots";
 import {
@@ -33,7 +35,12 @@ import {
 import { SelectField, type SelectFieldOption } from "../SelectField.tsx";
 import { RoleHarnessIcon } from "../roles/RoleHarnessIcon.tsx";
 import { groupsApi } from "./api.ts";
-import { deriveMemberRuntimeStatus, isGroupMemberVisibleInSidebar } from "./derive.ts";
+import {
+  deriveMemberRuntimeStatus,
+  isGroupMemberVisibleInSidebar,
+  resolveMemberHost,
+  type RemotePeerSummaryLike,
+} from "./derive.ts";
 import { MemberAvatar } from "./GroupAvatarStack.tsx";
 import { useImeGuard } from "./ime-guard.ts";
 import { getRoomMemberConfigCache } from "./member-config-cache.ts";
@@ -46,12 +53,18 @@ export interface GroupMemberManagementProps {
   readonly effectiveLeaderMemberId?: string | undefined;
   readonly sessionList: SessionListState;
   readonly sessionStatuses: SessionStatusSnapshot;
+  readonly workspacesSnapshot?: Pick<WorkspaceSnapshot, "items"> | undefined;
+  readonly peersByHostId?: ReadonlyMap<string, RemotePeerSummaryLike> | undefined;
+  readonly reconnectingPeerIds?: ReadonlySet<string> | undefined;
+  readonly onReconnectPeer?: ((peerId: string) => Promise<void>) | undefined;
   readonly groupStore: GroupStore;
   readonly harnessLabelOf: (harnessId: string) => string;
   readonly active: boolean;
   readonly hideHeader?: boolean | undefined;
   readonly memberSidebarVisibilitySupported: boolean;
   readonly canAddMembers: boolean;
+  readonly addMemberDisabled?: boolean | undefined;
+  readonly addMemberDisabledReason?: string | undefined;
   readonly onOpenAddMember: () => void;
   readonly onJumpMemberThread: (member: GroupMember) => void;
   readonly onRequestRemoveMember: (member: GroupMember) => void;
@@ -117,25 +130,33 @@ function WorktreeIcon(): ReactNode {
   );
 }
 
-function permissionModeIcon(modeId: string | undefined): ReactNode {
+function isDangerousPermission(modeId: string | undefined, dangerous?: boolean): boolean {
+  if (dangerous === true) return true;
+  if (dangerous === false) return false;
+  const normalized = (modeId ?? "").toLowerCase();
+  return (
+    normalized.includes("full-access") ||
+    normalized.includes("fullaccess") ||
+    normalized.includes("bypass") ||
+    normalized.includes("yolo") ||
+    normalized.includes("danger") ||
+    normalized.includes("skip")
+  );
+}
+
+function permissionModeIcon(modeId: string | undefined, dangerous?: boolean, size = 12): ReactNode {
+  if (isDangerousPermission(modeId, dangerous)) {
+    return <PermissionIconFullAccessRegular size={size} className={css.permissionDangerIcon} />;
+  }
   const normalized = (modeId ?? "").toLowerCase();
   if (
     normalized.includes("read-only") ||
     normalized.includes("readonly") ||
     normalized === "plan"
   ) {
-    return <PermissionIconReadOnlyRegular size={13} />;
+    return <PermissionIconReadOnlyRegular size={size} />;
   }
-  if (
-    normalized.includes("full-access") ||
-    normalized.includes("fullaccess") ||
-    normalized.includes("bypass") ||
-    normalized.includes("yolo") ||
-    normalized.includes("danger")
-  ) {
-    return <PermissionIconFullAccessRegular size={13} />;
-  }
-  return <PermissionIconWorkspaceWriteRegular size={13} />;
+  return <PermissionIconWorkspaceWriteRegular size={size} />;
 }
 
 function buildModelOptions(
@@ -174,11 +195,11 @@ function buildModelOptions(
   return options;
 }
 
-function resolveThinkingOptionsForSnapshot(
+export function resolveThinkingOptionsForSnapshot(
   snapshot: GroupMemberConfigSnapshot | undefined,
 ): readonly HarnessThinkingOption[] {
   if (!snapshot) return [];
-  if (snapshot.availableThinkingOptions && snapshot.availableThinkingOptions.length > 0) {
+  if (snapshot.availableThinkingOptions !== undefined) {
     return snapshot.availableThinkingOptions;
   }
   const catalog = snapshot.catalog;
@@ -188,7 +209,7 @@ function resolveThinkingOptionsForSnapshot(
     const allowed = new Set(matched.supportedThinkingOptionIds);
     return catalog.thinkingOptions.filter((opt) => allowed.has(opt.id));
   }
-  return catalog.thinkingOptions;
+  return catalog.thinkingOptionsScope === "activeModel" ? catalog.thinkingOptions : [];
 }
 
 function normalizePathCompare(p: string | undefined): string {
@@ -201,12 +222,18 @@ export function GroupMemberManagement({
   effectiveLeaderMemberId,
   sessionList,
   sessionStatuses,
+  workspacesSnapshot,
+  peersByHostId,
+  reconnectingPeerIds,
+  onReconnectPeer,
   groupStore,
   harnessLabelOf,
   active,
   hideHeader = false,
   memberSidebarVisibilitySupported,
   canAddMembers,
+  addMemberDisabled = false,
+  addMemberDisabledReason,
   onOpenAddMember,
   onJumpMemberThread,
   onRequestRemoveMember,
@@ -495,6 +522,8 @@ export function GroupMemberManagement({
               type="button"
               className={css.addMemberBtn}
               data-group-members-add=""
+              disabled={addMemberDisabled}
+              title={addMemberDisabled ? addMemberDisabledReason : undefined}
               onClick={onOpenAddMember}
             >
               <IconPlusOutlineRegular size={12} />
@@ -526,6 +555,9 @@ export function GroupMemberManagement({
             const trimmed = draft.trim();
             const dirty = trimmed.length > 0 && trimmed !== member.displayName;
             const runtime = deriveMemberRuntimeStatus(member, sessionList, sessionStatuses);
+            const memberHost = resolveMemberHost(member, room, workspacesSnapshot, peersByHostId);
+            const showHostBadge = room.remote === undefined && memberHost.isRemote;
+            const isMemberOffline = memberHost.isRemote && !memberHost.online;
             const snapshot = configsByMemberId[member.memberId];
             const isBusy =
               runtime.status === "running" ||
@@ -534,6 +566,7 @@ export function GroupMemberManagement({
             const nameBusy =
               savingNameId === member.memberId || togglingVisibilityIds.has(member.memberId);
             const configBusy = savingConfigByMember.has(member.memberId);
+            const configDisabled = isBusy || configBusy || isMemberOffline;
             const justSaved = savedMemberIds.has(member.memberId);
             const visibleInSidebar = isGroupMemberVisibleInSidebar(member);
             const visibilityLabel = t(
@@ -541,8 +574,12 @@ export function GroupMemberManagement({
             );
             const isLeader = effectiveLeaderMemberId === member.memberId;
             const memberCwd =
-              snapshot?.cwd ?? sessionList.byId[member.threadId as SessionId]?.cwd ?? undefined;
+              snapshot?.cwd ??
+              member.cwd ??
+              sessionList.byId[member.threadId as SessionId]?.cwd ??
+              undefined;
             const hasDistinctWorktree =
+              !memberHost.isRemote &&
               memberCwd !== undefined &&
               normalizePathCompare(memberCwd) !== "" &&
               normalizePathCompare(room.defaultCwd) !== "" &&
@@ -592,17 +629,16 @@ export function GroupMemberManagement({
             const showPermissionField = hasPermissionConcept;
 
             const showControlsSection =
-              configState === "loading" && snapshot === undefined
+              isMemberOffline ||
+              (configState === "loading" && snapshot === undefined
                 ? true
                 : configState !== "unsupported" &&
                   (showModelField ||
                     showThinkingField ||
                     showPermissionField ||
-                    snapshot?.error !== undefined);
+                    snapshot?.error !== undefined));
 
             const memberError = memberErrors[member.memberId];
-            const showGridTwoCol = !showThinkingField && showModelField && showPermissionField;
-            const showGridModelThinking = showModelField && showThinkingField;
 
             return (
               <div
@@ -701,9 +737,39 @@ export function GroupMemberManagement({
 
                     <div className={css.metaRow}>
                       <span className={css.harnessChip}>
-                        <RoleHarnessIcon harnessId={member.harnessId} size={11} />
+                        <RoleHarnessIcon
+                          harnessId={member.harnessId}
+                          hostId={memberHost.hostId}
+                          size={11}
+                        />
                         <span className={css.harnessName}>{harnessLabelOf(member.harnessId)}</span>
                       </span>
+
+                      {showHostBadge && memberHost.hostId !== undefined && (
+                        <span
+                          className={clsx(css.hostPill, isMemberOffline && css.hostPillOffline)}
+                          data-color={resolveRemotePeerColor(memberHost.hostId, memberHost.color)}
+                          data-member-host-badge={memberHost.hostId}
+                          title={memberHost.displayName}
+                        >
+                          <span className={css.hostPillDot} aria-hidden="true" />
+                          <span className={css.hostPillName}>{memberHost.displayName}</span>
+                        </span>
+                      )}
+
+                      {isMemberOffline && (
+                        <span className={clsx(css.metaPill, css.statusPillOffline)}>
+                          {t(
+                            memberHost.state === "connecting"
+                              ? "host.state.connecting"
+                              : memberHost.state === "auth-error"
+                                ? "host.state.auth-error"
+                                : memberHost.state === "disabled"
+                                  ? "host.state.disabled"
+                                  : "host.state.offline",
+                          )}
+                        </span>
+                      )}
 
                       {isLeader && (
                         <span className={clsx(css.metaPill, css.leaderPill)}>
@@ -814,165 +880,187 @@ export function GroupMemberManagement({
                     <div className={css.controlsDivider} />
                     {configState === "loading" && snapshot === undefined ? (
                       <div
-                        className={css.skeletonGrid}
+                        className={css.skeletonRow}
                         aria-busy="true"
                         aria-label={t("settings.members.loading")}
                       >
-                        <div className={css.skeletonBar} />
-                        <div className={css.skeletonBar} />
+                        <div className={clsx(css.skeletonBar, css.skeletonBarWide)} />
+                        <div className={clsx(css.skeletonBar, css.skeletonBarNarrow)} />
+                        <div className={clsx(css.skeletonBar, css.skeletonBarMedium)} />
                       </div>
                     ) : (
                       <>
                         {(showModelField || showThinkingField || showPermissionField) && (
-                          <div
-                            className={clsx(
-                              css.controlsGrid,
-                              showGridModelThinking && css.controlsGridModelThinking,
-                              showGridTwoCol && css.controlsGridTwoCol,
-                            )}
-                          >
-                            {showModelField && (
-                              <div className={css.controlCell}>
-                                <span className={css.controlLabel}>
-                                  {t("settings.members.model")}
-                                </span>
-                                {canSelectModel ? (
-                                  <div
-                                    className={css.selectField}
-                                    data-member-model-select={member.memberId}
-                                  >
-                                    <SelectField<string>
-                                      size="sm"
+                          <div className={css.inlineParamsBarWrap}>
+                            <div className={css.inlineParamsBar}>
+                              {showModelField && (
+                                <span className={css.inlineParamItem}>
+                                  {canSelectModel ? (
+                                    <Tooltip label={t("settings.members.model")} side="top" portal>
+                                      <div
+                                        className={clsx(css.selectField, css.selectFieldModel)}
+                                        data-member-model-select={member.memberId}
+                                      >
+                                        <SelectField<string>
+                                          size="sm"
+                                          portal
+                                          className={css.inlineSelect}
+                                          menuLabel={t("settings.members.model")}
+                                          ariaLabel={`${member.displayName} ${t("settings.members.model")}`}
+                                          placeholder={t("settings.members.modelPlaceholder")}
+                                          value={activeModelKey}
+                                          options={modelOptions}
+                                          disabled={configDisabled}
+                                          onChange={(nextKey) => {
+                                            const modelRef = harnessModelRefFromKey(nextKey);
+                                            void applyMemberConfigPatch(member, {
+                                              model: modelRef,
+                                            });
+                                          }}
+                                        />
+                                      </div>
+                                    </Tooltip>
+                                  ) : (
+                                    <Tooltip
+                                      label={t("settings.members.modelReadOnly")}
+                                      side="top"
                                       portal
-                                      ariaLabel={`${member.displayName} ${t("settings.members.model")}`}
-                                      placeholder={t("settings.members.modelPlaceholder")}
-                                      value={activeModelKey}
-                                      options={modelOptions}
-                                      disabled={isBusy || configBusy}
-                                      onChange={(nextKey) => {
-                                        const modelRef = harnessModelRefFromKey(nextKey);
-                                        void applyMemberConfigPatch(member, { model: modelRef });
-                                      }}
-                                    />
-                                  </div>
-                                ) : (
-                                  <Tooltip
-                                    label={t("settings.members.modelReadOnly")}
-                                    side="top"
-                                    portal
-                                  >
-                                    <div className={css.readOnlyValue}>
-                                      <span className={css.readOnlyText}>
-                                        {snapshot?.resolvedModelLabel ??
-                                          snapshot?.effectiveModel?.id ??
-                                          t("settings.members.modelPlaceholder")}
-                                      </span>
-                                    </div>
-                                  </Tooltip>
-                                )}
-                              </div>
-                            )}
-
-                            {showThinkingField && (
-                              <div className={css.controlCell}>
-                                <span className={css.controlLabel}>
-                                  {t("settings.members.thinking")}
-                                </span>
-                                {canSelectThinking ? (
-                                  <div
-                                    className={css.selectField}
-                                    data-member-thinking-select={member.memberId}
-                                  >
-                                    <SelectField<string>
-                                      size="sm"
-                                      portal
-                                      ariaLabel={`${member.displayName} ${t("settings.members.thinking")}`}
-                                      placeholder={t("settings.members.thinkingPlaceholder")}
-                                      value={activeThinkingId}
-                                      options={thinkingOptions.map((option) => ({
-                                        value: option.id,
-                                        label: option.label,
-                                      }))}
-                                      disabled={isBusy || configBusy}
-                                      onChange={(nextThinking) => {
-                                        void applyMemberConfigPatch(member, {
-                                          thinkingOptionId: nextThinking,
-                                        });
-                                      }}
-                                    />
-                                  </div>
-                                ) : (
-                                  <div className={css.readOnlyValue}>
-                                    <span className={css.readOnlyText}>
-                                      {activeThinkingId ||
-                                        t("settings.members.thinkingPlaceholder")}
-                                    </span>
-                                  </div>
-                                )}
-                              </div>
-                            )}
-
-                            {showPermissionField && (
-                              <div
-                                className={clsx(
-                                  css.controlCell,
-                                  showGridModelThinking && css.controlCellFull,
-                                )}
-                              >
-                                <span className={css.controlLabel}>
-                                  {t("settings.members.permission")}
-                                </span>
-                                {permissionFixed ? (
-                                  <Tooltip
-                                    label={t("settings.members.permissionFixedAtCreateHint")}
-                                    side="top"
-                                    portal
-                                  >
-                                    <div
-                                      className={css.readOnlyValue}
-                                      data-member-permission-readonly={member.memberId}
                                     >
-                                      <span className={css.readOnlyMain}>
-                                        {permissionModeIcon(activePermissionId)}
+                                      <div className={clsx(css.readOnlyChip, css.selectFieldModel)}>
+                                        <span className={css.readOnlyText}>
+                                          {snapshot?.resolvedModelLabel ??
+                                            snapshot?.effectiveModel?.id ??
+                                            t("settings.members.modelPlaceholder")}
+                                        </span>
+                                      </div>
+                                    </Tooltip>
+                                  )}
+                                </span>
+                              )}
+
+                              {showThinkingField && (
+                                <span className={css.inlineParamItem}>
+                                  {canSelectThinking ? (
+                                    <Tooltip
+                                      label={t("settings.members.thinking")}
+                                      side="top"
+                                      portal
+                                    >
+                                      <div
+                                        className={clsx(css.selectField, css.selectFieldThinking)}
+                                        data-member-thinking-select={member.memberId}
+                                      >
+                                        <SelectField<string>
+                                          size="sm"
+                                          portal
+                                          className={css.inlineSelect}
+                                          menuLabel={t("settings.members.thinking")}
+                                          ariaLabel={`${member.displayName} ${t("settings.members.thinking")}`}
+                                          placeholder={t("settings.members.thinkingPlaceholder")}
+                                          value={activeThinkingId}
+                                          options={thinkingOptions.map((option) => ({
+                                            value: option.id,
+                                            label: option.label,
+                                          }))}
+                                          disabled={configDisabled}
+                                          onChange={(nextThinking) => {
+                                            void applyMemberConfigPatch(member, {
+                                              thinkingOptionId: nextThinking,
+                                            });
+                                          }}
+                                        />
+                                      </div>
+                                    </Tooltip>
+                                  ) : (
+                                    <Tooltip
+                                      label={t("settings.members.thinking")}
+                                      side="top"
+                                      portal
+                                    >
+                                      <div
+                                        className={clsx(css.readOnlyChip, css.selectFieldThinking)}
+                                      >
+                                        <span className={css.readOnlyText}>
+                                          {activeThinkingId ||
+                                            t("settings.members.thinkingPlaceholder")}
+                                        </span>
+                                      </div>
+                                    </Tooltip>
+                                  )}
+                                </span>
+                              )}
+
+                              {showPermissionField && (
+                                <span className={css.inlineParamItem}>
+                                  {permissionFixed ? (
+                                    <Tooltip
+                                      label={t("settings.members.permissionFixedAtCreateHint")}
+                                      side="top"
+                                      portal
+                                    >
+                                      <div
+                                        className={clsx(
+                                          css.readOnlyChip,
+                                          css.selectFieldPermission,
+                                        )}
+                                        data-member-permission-readonly={member.memberId}
+                                      >
+                                        {permissionModeIcon(
+                                          activePermissionId,
+                                          activePermissionMode?.dangerous,
+                                          12,
+                                        )}
                                         <span className={css.readOnlyText}>
                                           {activePermissionMode?.label ??
                                             (activePermissionId ||
                                               t("settings.members.permissionPlaceholder"))}
                                         </span>
-                                      </span>
-                                      <span className={css.readOnlyTag}>
-                                        {t("settings.members.permissionFixedAtCreate")}
-                                      </span>
-                                    </div>
-                                  </Tooltip>
-                                ) : (
-                                  <div
-                                    className={css.selectField}
-                                    data-member-permission-select={member.memberId}
-                                  >
-                                    <SelectField<string>
-                                      size="sm"
+                                        <span className={css.readOnlyTag}>
+                                          {t("settings.members.permissionFixedAtCreate")}
+                                        </span>
+                                      </div>
+                                    </Tooltip>
+                                  ) : (
+                                    <Tooltip
+                                      label={t("settings.members.permission")}
+                                      side="top"
                                       portal
-                                      ariaLabel={`${member.displayName} ${t("settings.members.permission")}`}
-                                      placeholder={t("settings.members.permissionPlaceholder")}
-                                      leadingIcon={permissionModeIcon(activePermissionId)}
-                                      value={activePermissionId}
-                                      options={permissionModes.map((mode) => ({
-                                        value: mode.id,
-                                        label: mode.label,
-                                        icon: permissionModeIcon(mode.id),
-                                      }))}
-                                      disabled={isBusy || configBusy}
-                                      onChange={(nextModeId) => {
-                                        void applyMemberConfigPatch(member, {
-                                          permissionModeId: nextModeId,
-                                        });
-                                      }}
-                                    />
-                                  </div>
-                                )}
-                              </div>
-                            )}
+                                    >
+                                      <div
+                                        className={clsx(css.selectField, css.selectFieldPermission)}
+                                        data-member-permission-select={member.memberId}
+                                      >
+                                        <SelectField<string>
+                                          size="sm"
+                                          portal
+                                          className={css.inlineSelect}
+                                          menuLabel={t("settings.members.permission")}
+                                          ariaLabel={`${member.displayName} ${t("settings.members.permission")}`}
+                                          placeholder={t("settings.members.permissionPlaceholder")}
+                                          leadingIcon={permissionModeIcon(
+                                            activePermissionId,
+                                            activePermissionMode?.dangerous,
+                                            12,
+                                          )}
+                                          value={activePermissionId}
+                                          options={permissionModes.map((mode) => ({
+                                            value: mode.id,
+                                            label: mode.label,
+                                            icon: permissionModeIcon(mode.id, mode.dangerous, 13),
+                                          }))}
+                                          disabled={configDisabled}
+                                          onChange={(nextModeId) => {
+                                            void applyMemberConfigPatch(member, {
+                                              permissionModeId: nextModeId,
+                                            });
+                                          }}
+                                        />
+                                      </div>
+                                    </Tooltip>
+                                  )}
+                                </span>
+                              )}
+                            </div>
                           </div>
                         )}
 
@@ -987,10 +1075,10 @@ export function GroupMemberManagement({
                             </div>
                           )}
 
-                        {snapshot?.error !== undefined && memberError === undefined && (
+                        {isMemberOffline && (
                           <div
                             className={clsx(css.inlineNotice, css.inlineNoticeError)}
-                            role="alert"
+                            role="status"
                           >
                             <span className={css.inlineNoticeBody}>
                               <IconWarningOutlineRegular
@@ -998,18 +1086,69 @@ export function GroupMemberManagement({
                                 className={css.inlineNoticeIcon}
                               />
                               <span>
-                                {t("settings.members.inspectError", { message: snapshot.error })}
+                                {t("host.memberOfflineConfigHint", {
+                                  host: memberHost.displayName,
+                                })}
                               </span>
                             </span>
-                            <button
-                              type="button"
-                              className={css.retryLink}
-                              onClick={() => void loadMemberConfigs(member.memberId)}
-                            >
-                              {t("retry")}
-                            </button>
+                            {memberHost.peerId !== undefined &&
+                              memberHost.state !== "disabled" &&
+                              onReconnectPeer !== undefined && (
+                                <button
+                                  type="button"
+                                  className={css.retryLink}
+                                  disabled={reconnectingPeerIds?.has(memberHost.peerId) === true}
+                                  onClick={() => {
+                                    const peerId = memberHost.peerId;
+                                    if (!peerId) return;
+                                    void onReconnectPeer(peerId)
+                                      .then(() => loadMemberConfigs(member.memberId))
+                                      .catch((err: unknown) => {
+                                        const msg =
+                                          err instanceof Error ? err.message : String(err);
+                                        setMemberErrors((prev) => ({
+                                          ...prev,
+                                          [member.memberId]: t("host.reconnectFailed", {
+                                            host: memberHost.displayName,
+                                            message: msg,
+                                          }),
+                                        }));
+                                      });
+                                  }}
+                                >
+                                  {reconnectingPeerIds?.has(memberHost.peerId)
+                                    ? t("host.reconnecting")
+                                    : t("host.reconnect")}
+                                </button>
+                              )}
                           </div>
                         )}
+
+                        {!isMemberOffline &&
+                          snapshot?.error !== undefined &&
+                          memberError === undefined && (
+                            <div
+                              className={clsx(css.inlineNotice, css.inlineNoticeError)}
+                              role="alert"
+                            >
+                              <span className={css.inlineNoticeBody}>
+                                <IconWarningOutlineRegular
+                                  size={12}
+                                  className={css.inlineNoticeIcon}
+                                />
+                                <span>
+                                  {t("settings.members.inspectError", { message: snapshot.error })}
+                                </span>
+                              </span>
+                              <button
+                                type="button"
+                                className={css.retryLink}
+                                onClick={() => void loadMemberConfigs(member.memberId)}
+                              >
+                                {t("retry")}
+                              </button>
+                            </div>
+                          )}
                       </>
                     )}
                   </>

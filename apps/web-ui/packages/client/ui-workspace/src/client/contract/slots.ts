@@ -380,7 +380,7 @@ export type WorkspaceBrowserInjected = {
    * open it; without an explicit workspace, inherit the current Session
    * Workspace, then the recent Workspace, or clear into the New Session view.
    */
-  startSession: (workspaceId?: WorkspaceId) => void;
+  startSession: (workspaceId?: WorkspaceId, options?: { readonly sectionId?: string }) => void;
   /** Copy the source Host's exact directory path without opening its Workspace or Session. */
   copyWorkingDirectory: (cwd: string) => void;
   /** Open a real Session, optionally in a side-by-side split pane when Alt/Option-clicked. */
@@ -406,6 +406,8 @@ export type WorkspaceBrowserInjected = {
    * the read goes on until it reaches one of that Workspace's Sessions or the catalog ends.
    */
   loadMoreSessions: (workspaceId?: WorkspaceId) => void;
+  /** Explicitly load one bounded batch of unloaded descendants under an expanded parent Session. */
+  loadMoreChildren?: ((parentSessionId: SessionId, limit?: number) => void) | undefined;
   /** Maximum number of merged rows rendered for one search. */
   searchResultLimit: number;
   /** Open the Session rename dialog; row actions and keyboard commands raise this request. */
@@ -416,7 +418,12 @@ export type WorkspaceBrowserInjected = {
   setWorkspacePinned?: ((workspaceId: WorkspaceId, pinned: boolean) => Promise<void>) | undefined;
   /** Move a local Codex project into a native sidebar section, or back to Workspaces. */
   moveWorkspaceToSection?:
-    ((workspaceId: WorkspaceId, sectionId: string | null) => Promise<void>) | undefined;
+    | ((
+        workspaceId: WorkspaceId,
+        sectionId: string | null,
+        beforeWorkspaceId?: WorkspaceId | null,
+      ) => Promise<void>)
+    | undefined;
   /** Rename a Host Workspace (rejects on name conflict; resolves on durability). */
   renameWorkspace: (workspaceId: WorkspaceId, title: string) => Promise<void>;
   /** Delete only a Host Workspace registration; directory and Session logs remain. */

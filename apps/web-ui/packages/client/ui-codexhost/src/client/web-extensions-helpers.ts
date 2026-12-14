@@ -1,17 +1,20 @@
 /** Shared presentation, capability badge, filtering, version, and safety helpers for Host extensions UI. */
 import {
-  HOST_EXTENSION_CATALOG_SCREENSHOT_PATH,
   HOST_EXTENSION_FEATURED_LIMIT,
   HOST_EXTENSION_MARKETPLACE_SORT_MODES,
+  isHostExtensionCompatibleWithHost,
+  rankHostExtensionCatalogEntries,
+  selectFeaturedHostExtensions,
+  type HostExtensionMarketplaceSortMode,
+} from "@codexhost/shared-contracts/constants";
+import {
+  HOST_EXTENSION_CATALOG_SCREENSHOT_PATH,
   compareExtensionVersions,
   hostExtensionCapabilities,
   hostExtensionGitHubSourceSchema,
   hostExtensionTargets,
-  isHostExtensionCompatibleWithHost,
-  rankHostExtensionCatalogEntries,
   resolveDesktopExtensionSlots,
   resolveLocalizedExtensionText,
-  selectFeaturedHostExtensions,
   type DesktopExtensionCategory,
   type DesktopExtensionSettingField,
   type HostExtensionCapabilities,
@@ -20,7 +23,6 @@ import {
   type HostExtensionInstallation,
   type HostExtensionListItem,
   type HostExtensionManifestV2,
-  type HostExtensionMarketplaceSortMode,
   type HostExtensionOperationStatus,
   type HostExtensionTarget,
   type HostExtensionsListResult,
@@ -374,13 +376,8 @@ export function selectFeaturedCatalogEntries(
   return selectFeaturedHostExtensions(entries, { host, limit });
 }
 
-export function hasHostCatalogUpdate(
-  installed: HostExtensionListItem | undefined,
-  catalogEntry: HostExtensionCatalogEntry | undefined,
-): boolean {
-  if (!installed || installed.state !== "valid" || !catalogEntry) return false;
-  return compareExtensionVersions(catalogEntry.version, installed.manifest.version) > 0;
-}
+import { hasHostCatalogUpdate } from "./host-extension-update-check.ts";
+export { hasHostCatalogUpdate };
 
 export function needsAttention(item: HostExtensionListItem): boolean {
   return (
@@ -779,4 +776,27 @@ export function buildDefaultSettings(
     next[field.key] = fieldDefaultValue(field);
   }
   return next;
+}
+
+const CODEXHOST_GITHUB_REPO_LOWER = "bytepioneer-ai/codex-host";
+const GITHUB_REPO_SLUG = /^[a-z0-9-]+\/[a-z0-9_.-]+$/iu;
+const GITHUB_REPO_URL =
+  /^https:\/\/github\.com\/([a-z0-9-]+)\/([a-z0-9_.-]+?)(?:\.git)?(?:[/?#]|$)/iu;
+
+/**
+ * Resolves a plugin's GitHub `owner/repo` from a catalog URL or `owner/repo` string when eligible
+ * for install-time starring (excludes non-GitHub URLs, malformed values, and CodexHost itself).
+ */
+export function resolveEligibleGitHubRepository(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  let repository: string | undefined;
+  if (GITHUB_REPO_SLUG.test(trimmed)) {
+    repository = trimmed;
+  } else {
+    const match = GITHUB_REPO_URL.exec(trimmed);
+    if (match) repository = `${match[1]}/${match[2]}`;
+  }
+  if (!repository || !GITHUB_REPO_SLUG.test(repository)) return undefined;
+  return repository.toLowerCase() === CODEXHOST_GITHUB_REPO_LOWER ? undefined : repository;
 }

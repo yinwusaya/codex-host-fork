@@ -5,13 +5,16 @@
  * (which mounts `GroupChatPage` without `ui-sidebar-right`) continues using the shared
  * `GroupSharedMemoryView` inside `GroupMemoryModal` without losing functionality.
  */
-import { useCallback, useSyncExternalStore, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useSyncExternalStore, type ReactNode } from "react";
 import type { Context as ClientContext } from "@deepseek-ai/cordis";
 import type { PropsLocale, PropsRuntime } from "@deepseek-ai/dsh-client-ui-slots";
 import type {} from "@deepseek-ai/dsh-client-ui-sidebar-right/client";
-import { GROUP_MEMORY_MAX_BYTES } from "@codexhost/shared-contracts";
+import { GROUP_MEMORY_MAX_BYTES } from "@codexhost/shared-contracts/group-chat";
+import { IconSparkleRegular } from "@deepseek-ai/dsh-client-ui-primitives";
 import { canConfigureGroupSharedMemoryMaxBytes } from "./derive.ts";
-import { GroupMemoryIcon, GroupSharedMemoryView } from "./GroupSharedMemoryView.tsx";
+const LoadedGroupSharedMemoryView = lazy(async () => ({
+  default: (await import("./GroupSharedMemoryView.tsx")).GroupSharedMemoryView,
+}));
 import type { GroupStore } from "./store.ts";
 
 export const GROUP_MEMORY_TAB_KIND = "codexhost-group-memory";
@@ -38,7 +41,7 @@ type GroupMemoryTabTitleProps = PropsRuntime<"sidebar.right.pane.tab.title"> &
 function GroupMemoryTabTitle({ t }: GroupMemoryTabTitleProps): ReactNode {
   return (
     <>
-      <GroupMemoryIcon size={14} />
+      <IconSparkleRegular size={14} />
       <span>{t("header.memory")}</span>
     </>
   );
@@ -91,19 +94,21 @@ function GroupMemoryTabBody({ useTabInfo, groupStore, t }: GroupMemoryTabBodyPro
   }
 
   return (
-    <GroupSharedMemoryView
-      open
-      roomId={room.roomId}
-      roomMemoryVersion={room.memoryVersion}
-      roomMemoryMaxBytes={room.memoryMaxBytes ?? GROUP_MEMORY_MAX_BYTES}
-      canConfigureMaxBytes={canConfigureGroupSharedMemoryMaxBytes(room)}
-      groupStore={groupStore}
-      onNotify={handleNotify}
-      onJumpThread={handleJumpThread}
-      surface="tab"
-      wide={fullscreen}
-      t={t}
-    />
+    <Suspense fallback={null}>
+      <LoadedGroupSharedMemoryView
+        open
+        roomId={room.roomId}
+        roomMemoryVersion={room.memoryVersion}
+        roomMemoryMaxBytes={room.memoryMaxBytes ?? GROUP_MEMORY_MAX_BYTES}
+        canConfigureMaxBytes={canConfigureGroupSharedMemoryMaxBytes(room)}
+        groupStore={groupStore}
+        onNotify={handleNotify}
+        onJumpThread={handleJumpThread}
+        surface="tab"
+        wide={fullscreen}
+        t={t}
+      />
+    </Suspense>
   );
 }
 

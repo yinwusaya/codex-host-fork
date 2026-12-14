@@ -25,7 +25,9 @@ import {
   EXTENSION_LIKES_MAX_PER_EXTENSION,
   resolveLocalizedExtensionText,
   type DesktopExtensionCategory,
+  type ExtensionStarBackfillResult,
   type HostExtensionCatalogEntry,
+  type HostExtensionInstallSource,
   type HostExtensionInstallation,
   type HostExtensionListItem,
   type HostExtensionsCatalogResult,
@@ -58,6 +60,7 @@ import {
   matchesInstalledSearch,
   needsAttention,
   rankHostExtensionCatalogEntries,
+  resolveEligibleGitHubRepository,
   resolveOptionalLocalizedText,
   selectFeaturedCatalogEntries,
   sortModeLabel,
@@ -76,6 +79,8 @@ import {
   InstallWebExtensionDialog,
   type InstallWebExtensionRequest,
 } from "./InstallWebExtensionDialog.tsx";
+import { ExtensionInstallStarModal } from "./ExtensionInstallStarModal.tsx";
+import { ExtensionStarBackfillCard } from "./ExtensionStarBackfillCard.tsx";
 import { CreateWebExtensionDialog } from "./CreateWebExtensionDialog.tsx";
 import css from "./WebExtensionsSection.module.css";
 
@@ -104,6 +109,25 @@ type SelectedRef =
   | { readonly kind: "market"; readonly id: string };
 
 type Feedback = ExtensionsFeedback;
+
+const INSTALL_STAR_PRECHECK_TIMEOUT_MS = 3_500;
+/** Waits after each failed attempt to record the installed-plugins Star prompt as shown. */
+const STAR_BACKFILL_SHOWN_RETRY_MS = [1_000, 3_000, 0] as const;
+
+type PendingStarInstall =
+  | {
+      readonly kind: "catalog";
+      readonly entry: HostExtensionCatalogEntry;
+      readonly displayName: string;
+      readonly repository: string;
+    }
+  | {
+      readonly kind: "github";
+      readonly source: Extract<HostExtensionInstallSource, { type: "github" }>;
+      readonly displayName: string;
+      readonly repository: string;
+      readonly resolve: (installed: boolean) => void;
+    };
 
 interface WorkspaceCacheSnapshot {
   listData: HostExtensionsListResult | null;
@@ -373,6 +397,9 @@ export function WebExtensionsSection({
   const [createOpen, setCreateOpen] = useState(false);
   const [recoverOpen, setRecoverOpen] = useState(false);
   const [selectedRef, setSelectedRef] = useState<SelectedRef | null>(null);
+  const [pendingStarInstall, setPendingStarInstall] = useState<PendingStarInstall | null>(null);
+  const [starBackfillCount, setStarBackfillCount] = useState(0);
+  const starBackfillShownRef = useRef(false);
 
   const [pendingById, setPendingById] = useState<ReadonlyMap<string, ExtensionPendingAction>>(
     () => new Map(),
@@ -393,6 +420,8 @@ export function WebExtensionsSection({
   const recoveringRef = useRef(false);
   const selectedRefCurrent = useRef<SelectedRef | null>(null);
   selectedRefCurrent.current = selectedRef;
+  const pendingStarInstallRef = useRef<PendingStarInstall | null>(null);
+  pendingStarInstallRef.current = pendingStarInstall;
   const configRevisionRef = useRef(initialSnapshot?.listData?.configuration.revision ?? 0);
   const toggleQueueRef = useRef<Promise<void>>(Promise.resolve());
   const listRequestTokenRef = useRef(0);
@@ -405,8 +434,78 @@ export function WebExtensionsSection({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (pendingStarInstallRef.current?.kind === "github") {
+        pendingStarInstallRef.current.resolve(false);
+      }
     };
   }, []);
+
+  // One-time offer to star plugins installed before the install-time prompt. The card records
+  // itself as shown once it renders, so it never appears again whether the user stars,
+  // dismisses, or leaves; a standalone plugin page does not use up that one showing.
+  useEffect(() => {
+    const { getStarBackfill, setStarBackfill } = transport;
+    if (!getStarBackfill || !setStarBackfill) return;
+    const controller = new AbortController();
+    getStarBackfill(controller.signal).then(
+      (state) => {
+        if (!controller.signal.aborted && state.show) setStarBackfillCount(state.count);
+      },
+      () => undefined,
+    );
+    return () => controller.abort();
+  }, [transport]);
+
+  // A standalone plugin page unmounts the card but keeps this section; once the card was seen,
+  // leaving the list consumes it so coming back does not show it again.
+  useEffect(() => {
+    if (selectedPage !== null && starBackfillShownRef.current) setStarBackfillCount(0);
+  }, [selectedPage]);
+
+  const handleStarBackfillShown = useCallback(() => {
+    starBackfillShownRef.current = true;
+    const record = async () => {
+      // The write is idempotent; retry a dropped connection a few times so the card stays one-time.
+      for (const delay of STAR_BACKFILL_SHOWN_RETRY_MS) {
+        try {
+          await transport.setStarBackfill?.({ action: "shown" });
+          return;
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+      }
+    };
+    void record();
+  }, [transport]);
+
+  const handleStarBackfill = async (): Promise<void> => {
+    let result: ExtensionStarBackfillResult = { status: "failed", starred: 0 };
+    try {
+      result = (await transport.setStarBackfill?.({ action: "star" })) ?? result;
+    } catch {
+      // Reported as failed below.
+    }
+    if (!mountedRef.current) return;
+    setStarBackfillCount(0);
+    const { status, starred } = result;
+    setFeedback(
+      status === "failed"
+        ? { tone: "warning", text: t("extensions.starBackfill.failed") }
+        : status === "partial"
+          ? { tone: "warning", text: t("extensions.starBackfill.partial", { count: starred }) }
+          : starred === 0
+            ? { tone: "success", text: t("extensions.starBackfill.alreadyDone") }
+            : {
+                tone: "success",
+                text: t(
+                  starred === 1
+                    ? "extensions.starBackfill.doneOne"
+                    : "extensions.starBackfill.done",
+                  { count: starred },
+                ),
+              },
+    );
+  };
 
   useEffect(() => {
     return adapter.subscribeCustomSettingsPages?.(() => {
@@ -1165,7 +1264,36 @@ export function WebExtensionsSection({
     return { tone: "success", text: t("extensions.installedSuccess", { name }) };
   };
 
-  const handleInstallMarket = (entry: HostExtensionCatalogEntry) => {
+  const shouldPromptInstallStar = useCallback(
+    async (repository: string | undefined): Promise<boolean> => {
+      if (!repository || !transport.getAutoStar || !transport.setAutoStar) return false;
+      const controller = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const timeout = new Promise<null>((resolve) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            resolve(null);
+          }, INSTALL_STAR_PRECHECK_TIMEOUT_MS);
+        });
+        const state = await Promise.race([
+          transport.getAutoStar({ repository }, controller.signal).catch(() => null),
+          timeout,
+        ]);
+        return (
+          state !== null &&
+          state.ghAvailable &&
+          state.enabled === null &&
+          state.alreadyStarred === false
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    [transport],
+  );
+
+  const executeCatalogInstall = (entry: HostExtensionCatalogEntry, starRepository?: boolean) => {
     const name = resolveLocalizedExtensionText(entry.name, contentLocale);
     void runExtensionMutation(
       entry.id,
@@ -1176,6 +1304,7 @@ export function WebExtensionsSection({
             type: "catalog",
             id: entry.id,
           },
+          ...(starRepository !== undefined ? { starRepository } : {}),
         });
         return { installed };
       },
@@ -1184,6 +1313,28 @@ export function WebExtensionsSection({
           buildInstallFeedback(outcome.installed, refreshed, name),
       },
     );
+  };
+
+  const handleInstallMarket = (entry: HostExtensionCatalogEntry) => {
+    if (recoveringRef.current || pendingByIdRef.current.has(entry.id)) return;
+    const name = resolveLocalizedExtensionText(entry.name, contentLocale);
+    const repository = resolveEligibleGitHubRepository(entry.repository);
+    if (!repository || !transport.getAutoStar || !transport.setAutoStar) {
+      executeCatalogInstall(entry);
+      return;
+    }
+    pendingByIdRef.current.set(entry.id, "install");
+    setPendingById(new Map(pendingByIdRef.current));
+    void shouldPromptInstallStar(repository).then((prompt) => {
+      pendingByIdRef.current.delete(entry.id);
+      if (!mountedRef.current) return;
+      setPendingById(new Map(pendingByIdRef.current));
+      if (prompt) {
+        setPendingStarInstall({ kind: "catalog", entry, displayName: name, repository });
+        return;
+      }
+      executeCatalogInstall(entry);
+    });
   };
 
   const handleUpdate = (item: HostExtensionValidItem, entry: HostExtensionCatalogEntry) => {
@@ -1282,6 +1433,26 @@ export function WebExtensionsSection({
     })();
   };
 
+  const executeGitHubInstall = (
+    source: Extract<HostExtensionInstallSource, { type: "github" }>,
+    starRepository?: boolean,
+  ): Promise<boolean> =>
+    runManualInstall(
+      () =>
+        transport.install({
+          source,
+          ...(starRepository !== undefined ? { starRepository } : {}),
+        }),
+      {
+        resolveFeedback: (installed, refreshed) =>
+          buildInstallFeedback(installed, refreshed, source.repository),
+        onSuccess: () => {
+          setInstallOpen(false);
+          setActiveView("installed");
+        },
+      },
+    );
+
   const handleManualInstall = (request: InstallWebExtensionRequest): Promise<boolean> => {
     if (request.kind === "zip") {
       return runManualInstall(() => transport.uploadZip(request.file), {
@@ -1294,13 +1465,28 @@ export function WebExtensionsSection({
       });
     }
     if (request.kind === "github") {
-      return runManualInstall(() => transport.install({ source: request.source }), {
-        resolveFeedback: (installed, refreshed) =>
-          buildInstallFeedback(installed, refreshed, request.source.repository),
-        onSuccess: () => {
-          setInstallOpen(false);
-          setActiveView("installed");
-        },
+      if (recoveringRef.current || manualInstallingRef.current) return Promise.resolve(false);
+      const repository = resolveEligibleGitHubRepository(request.source.repository);
+      if (!repository || !transport.getAutoStar || !transport.setAutoStar) {
+        return executeGitHubInstall(request.source);
+      }
+      manualInstallingRef.current = true;
+      setManualInstalling(true);
+      setInstallError(null);
+      return shouldPromptInstallStar(repository).then((prompt) => {
+        manualInstallingRef.current = false;
+        if (mountedRef.current) setManualInstalling(false);
+        if (!mountedRef.current) return false;
+        if (!prompt) return executeGitHubInstall(request.source);
+        return new Promise<boolean>((resolve) => {
+          setPendingStarInstall({
+            kind: "github",
+            source: request.source,
+            displayName: request.source.repository,
+            repository,
+            resolve,
+          });
+        });
       });
     }
     return runManualInstall(
@@ -1317,6 +1503,33 @@ export function WebExtensionsSection({
         },
       },
     );
+  };
+
+  const handleDismissStarPrompt = () => {
+    const target = pendingStarInstallRef.current;
+    setPendingStarInstall(null);
+    if (target?.kind === "github") target.resolve(false);
+  };
+
+  const handleConfirmStarPrompt = async ({
+    star,
+    remember,
+  }: {
+    readonly star: boolean;
+    readonly remember: boolean;
+  }): Promise<void> => {
+    const target = pendingStarInstallRef.current;
+    if (!target) return;
+    if (remember && transport.setAutoStar) {
+      await transport.setAutoStar({ enabled: star });
+    }
+    if (!mountedRef.current) return;
+    setPendingStarInstall(null);
+    if (target.kind === "catalog") {
+      executeCatalogInstall(target.entry, star);
+    } else {
+      void executeGitHubInstall(target.source, star).then(target.resolve);
+    }
   };
 
   const handleRefreshAll = () => {
@@ -2359,6 +2572,28 @@ export function WebExtensionsSection({
         }
         myLikes={detailTarget?.catalog ? (market.myLikes[detailTarget.catalog.id] ?? 0) : undefined}
         onLike={detailTarget?.catalog && canLike ? handleLikeExtension : undefined}
+      />
+
+      <ExtensionInstallStarModal
+        t={t}
+        target={
+          pendingStarInstall
+            ? {
+                displayName: pendingStarInstall.displayName,
+                repository: pendingStarInstall.repository,
+              }
+            : null
+        }
+        onClose={handleDismissStarPrompt}
+        onChoose={handleConfirmStarPrompt}
+      />
+
+      <ExtensionStarBackfillCard
+        t={t}
+        count={starBackfillCount}
+        onShown={handleStarBackfillShown}
+        onClose={() => setStarBackfillCount(0)}
+        onStar={handleStarBackfill}
       />
 
       <Modal

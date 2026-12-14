@@ -8,10 +8,13 @@ import type {
 import type { WorkspaceView } from "@deepseek-ai/dsh-api-workspace-controller/client";
 import {
   buildThreadTree,
+  effectiveThreadDescendantCount,
   THREAD_CHILDREN_INITIAL_LIMIT,
   THREAD_CHILDREN_PAGE_SIZE,
+  threadChildrenMoreInfo,
   threadChildrenOverflowKey,
   threadChildrenWindow,
+  unloadedThreadDescendantCount,
   visibleThreadRowKeys,
   visibleThreadRows,
 } from "../src/client/thread-tree.ts";
@@ -1080,5 +1083,285 @@ it("applies per-parent child windows across nested subtrees and emits matching k
   assert.equal(
     threadChildrenOverflowKey("p1", "linked:ws-1:p1"),
     "linked:ws-1:overflow-children:p1",
+  );
+});
+
+it("prefers authoritative serverDescendantCount over truncated loaded counts and drives local-then-remote child pagination", () => {
+  const parent: SessionSummary = {
+    ...row("parent", null, 500),
+    projectionValues: {
+      threadTreeParent: null,
+      threadTreeDescendantCount: 220,
+      threadReference: { hostId: "remote-peer:p1", threadId: "parent" },
+    },
+  };
+  const loadedChildren = Array.from({ length: 36 }, (_, i): SessionSummary => ({
+    ...row(`child-${i}`, "parent", 400 - i),
+    projectionValues: {
+      threadTreeParent: "parent",
+      threadTreeDescendantCount: 0,
+      threadReference: { hostId: "remote-peer:p1", threadId: `child-${i}` },
+    },
+  }));
+  const list = catalog(parent, ...loadedChildren);
+
+  const forest = deriveThreadForest(list, state, new Map());
+  assert.equal(forest.length, 1);
+  const root = forest[0]!;
+  assert.equal(root.tree?.descendantCount, 36);
+  assert.equal(root.serverDescendantCount, 220);
+  assert.equal(effectiveThreadDescendantCount(root), 220);
+  assert.equal(unloadedThreadDescendantCount(root), 184);
+
+  // Initial expansion renders only 5 rows locally; remaining = 31 local + 184 unloaded = 215,
+  // and clicking "Show more" reveals local children first before fetching from server.
+  const firstWindow = threadChildrenWindow(root.tree!.children, THREAD_CHILDREN_INITIAL_LIMIT);
+  assert.equal(firstWindow.rows.length, 5);
+  assert.equal(firstWindow.hiddenCount, 31);
+  const firstMore = threadChildrenMoreInfo(root, firstWindow.hiddenCount, "idle");
+  assert.deepEqual(firstMore, {
+    visible: true,
+    remainingCount: 215,
+    unloadedCount: 184,
+    needsServerFetch: false,
+    loading: false,
+    retry: false,
+  });
+
+  // Once all 36 locally loaded rows are revealed, button switches to server fetch with 184 remaining.
+  const allLocalWindow = threadChildrenWindow(
+    root.tree!.children,
+    THREAD_CHILDREN_INITIAL_LIMIT + THREAD_CHILDREN_PAGE_SIZE * 2,
+  );
+  assert.equal(allLocalWindow.rows.length, 36);
+  assert.equal(allLocalWindow.hiddenCount, 0);
+  const remoteMore = threadChildrenMoreInfo(root, allLocalWindow.hiddenCount, "idle");
+  assert.deepEqual(remoteMore, {
+    visible: true,
+    remainingCount: 184,
+    unloadedCount: 184,
+    needsServerFetch: true,
+    loading: false,
+    retry: false,
+  });
+  assert.equal(threadChildrenMoreInfo(root, 0, "loading").loading, true);
+  assert.equal(threadChildrenMoreInfo(root, 0, "retry").retry, true);
+  assert.equal(threadChildrenMoreInfo(root, 0, "done").visible, false);
+
+  // Keyboard row keys retain the overflow control while server descendants remain unloaded.
+  const keys = visibleThreadRowKeys([root], { parent: true }, (sid) => `session:${sid}`, {
+    defaultChildLimit: THREAD_CHILDREN_INITIAL_LIMIT,
+    childLimits: { parent: 45 },
+    hasMoreChildren: (node) => unloadedThreadDescendantCount(node) > 0,
+  });
+  assert.ok(keys.includes("session:overflow-children:parent"));
+
+  // Under archived-only filter, unarchived serverDescendantCount is ignored.
+  const archivedOnlyForest = deriveThreadForest(
+    list,
+    { ...state, archivedSessionIds: [id("parent")], archivedFilter: "only" },
+    new Map(),
+  );
+  assert.equal(archivedOnlyForest[0]?.serverDescendantCount, undefined);
+  assert.equal(effectiveThreadDescendantCount(archivedOnlyForest[0]!), 0);
+
+  // Under archivedFilter="show", archived loaded descendants must not mask unloaded unarchived ones.
+  const showParent: SessionSummary = {
+    ...row("show-parent", null, 500),
+    projectionValues: { threadTreeParent: null, threadTreeDescendantCount: 10 },
+  };
+  const showChildren: SessionSummary[] = [
+    ...Array.from({ length: 8 }, (_, i) => ({
+      ...row(`live-${i}`, "show-parent", 400 - i),
+      projectionValues: { threadTreeParent: "show-parent", threadTreeDescendantCount: 0 },
+    })),
+    ...Array.from({ length: 3 }, (_, i) => ({
+      ...row(`arch-${i}`, "show-parent", 300 - i),
+      projectionValues: { threadTreeParent: "show-parent", threadTreeDescendantCount: 0 },
+    })),
+  ];
+  const showForest = deriveThreadForest(
+    catalog(showParent, ...showChildren),
+    {
+      ...state,
+      archivedSessionIds: [id("arch-0"), id("arch-1"), id("arch-2")],
+      archivedFilter: "show",
+    },
+    new Map(),
+  );
+  const showRoot = showForest[0]!;
+  assert.equal(showRoot.tree?.descendantCount, 11);
+  assert.equal(showRoot.tree?.unarchivedDescendantCount, 8);
+  assert.equal(unloadedThreadDescendantCount(showRoot), 2);
+  assert.equal(effectiveThreadDescendantCount(showRoot), 13);
+  assert.equal(effectiveThreadDescendantCount(showRoot, "done"), 11);
+  assert.deepEqual(threadChildrenMoreInfo(showRoot, 0, "idle"), {
+    visible: true,
+    remainingCount: 2,
+    unloadedCount: 2,
+    needsServerFetch: true,
+    loading: false,
+    retry: false,
+  });
+});
+
+it("uses the current recursive tree for the collapsed count after the last descendant page", () => {
+  const parent = row("root");
+  parent.projectionValues = { ...parent.projectionValues, threadTreeDescendantCount: 5 };
+  const child = row("child", "root");
+  const grandchild = row("grandchild", "child");
+  const orphan = row("orphan", "missing-parent");
+  const list = catalog(parent, child, grandchild, orphan);
+  const forest = deriveThreadForest(list, state, new Map());
+  const root = forest.find((node) => node.id === parent.id)!;
+
+  assert.deepEqual(new Set(forest.map((node) => node.id)), new Set([parent.id, orphan.id]));
+  assert.equal(effectiveThreadDescendantCount(root, "retry"), 5);
+  assert.equal(effectiveThreadDescendantCount(root, "done"), 2);
+  assert.equal(threadChildrenMoreInfo(root, 0, "done").visible, false);
+  assert.equal(threadChildrenMoreInfo(root, 1, "done").remainingCount, 1);
+  assert.equal(effectiveThreadDescendantCount(root, "idle"), 5);
+
+  const recoveredParent = row("missing-parent", "root");
+  const updated = deriveThreadForest(
+    catalog(parent, child, grandchild, orphan, recoveredParent),
+    state,
+    new Map(),
+  );
+  assert.equal(effectiveThreadDescendantCount(updated[0]!, "done"), 4);
+});
+
+it("suppresses parent completed status while an unarchived delegated child is running and guards duplicates and cycles", () => {
+  const parent = row("parent");
+  const runningChild = { ...row("child-running", "parent"), running: true };
+  const archivedChild = { ...row("child-archived", "parent"), running: true };
+  const list = catalog(parent, runningChild, archivedChild);
+  const statuses = new Map([
+    [id("parent"), { running: false, completionUnread: true, pendingInteraction: undefined }],
+    [
+      id("child-running"),
+      { running: true, completionUnread: false, pendingInteraction: undefined },
+    ],
+    [
+      id("child-archived"),
+      { running: true, completionUnread: false, pendingInteraction: undefined },
+    ],
+  ]);
+
+  const activeForest = deriveThreadForest(
+    list,
+    { ...state, archivedSessionIds: [id("child-archived")] },
+    statuses,
+  );
+  const activeParent = activeForest.find((node) => node.id === id("parent"));
+  assert.equal(activeParent?.completed, false);
+
+  // Once the only unarchived delegated child stops (archived running child is ignored), parent becomes completed.
+  const settledStatuses = new Map(statuses);
+  settledStatuses.set(id("child-running"), {
+    running: false,
+    completionUnread: true,
+    pendingInteraction: undefined,
+  });
+  const settledList = catalog(parent, { ...runningChild, running: false }, archivedChild);
+  const settledForest = deriveThreadForest(
+    settledList,
+    { ...state, archivedSessionIds: [id("child-archived")] },
+    settledStatuses,
+  );
+  assert.equal(settledForest.find((node) => node.id === id("parent"))?.completed, true);
+
+  // Duplicate presence in subagentCatalog and threadTreeParent must not double-count, and cycles must not loop.
+  const dupList = catalog(parent, runningChild);
+  dupList.projectionsBySession = {
+    [id("parent")]: {
+      state: "ready",
+      error: null,
+      values: {
+        subagentCatalog: [{ id: id("child-running"), mode: "unknown", createdAt: 1, label: "Dup" }],
+      },
+    },
+  };
+  const dupParent = deriveThreadForest(dupList, state, statuses).find(
+    (node) => node.id === id("parent"),
+  );
+  assert.equal(dupParent?.completed, false);
+  assert.equal(dupParent?.runningSubagentCount, 1);
+
+  const cycleA = row("cycle-a", "cycle-b");
+  const cycleB = { ...row("cycle-b", "cycle-a"), running: true };
+  const selfLoop = { ...row("self-loop", "self-loop"), running: false };
+  const cycleStatuses = new Map([
+    [id("cycle-a"), { running: false, completionUnread: true, pendingInteraction: undefined }],
+    [id("cycle-b"), { running: true, completionUnread: false, pendingInteraction: undefined }],
+    [id("self-loop"), { running: false, completionUnread: true, pendingInteraction: undefined }],
+  ]);
+  const cycleForest = deriveThreadForest(catalog(cycleA, cycleB, selfLoop), state, cycleStatuses);
+  assert.equal(cycleForest.find((node) => node.id === id("cycle-a"))?.completed, true);
+  assert.equal(cycleForest.find((node) => node.id === id("self-loop"))?.completed, true);
+
+  // An unarchived running grandchild under an archived intermediate child still suppresses parent completed.
+  const gp = row("gp");
+  const archivedMid = { ...row("archived-mid", "gp"), running: false };
+  const liveGrandchild = { ...row("live-grandchild", "archived-mid"), running: true };
+  const deepStatuses = new Map([
+    [id("gp"), { running: false, completionUnread: true, pendingInteraction: undefined }],
+    [
+      id("archived-mid"),
+      { running: false, completionUnread: false, pendingInteraction: undefined },
+    ],
+    [
+      id("live-grandchild"),
+      { running: true, completionUnread: false, pendingInteraction: undefined },
+    ],
+  ]);
+  const deepForest = deriveThreadForest(
+    catalog(gp, archivedMid, liveGrandchild),
+    { ...state, archivedSessionIds: [id("archived-mid")] },
+    deepStatuses,
+  );
+  assert.equal(deepForest.find((node) => node.id === id("gp"))?.completed, false);
+});
+
+it("keeps both handed-off source and target rows visible independently in the sidebar", () => {
+  const source = {
+    ...row("handoff-source"),
+    projectionValues: { codexhostHandoffTarget: id("handoff-target") },
+  };
+  const target = row("handoff-target");
+  const list = catalog(source, target);
+  const state = {
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+    archivedFilter: "default" as const,
+  };
+
+  const idleForest = deriveThreadForest(list, state, new Map());
+  assert.deepEqual(
+    idleForest.map((node) => node.id),
+    [id("handoff-source"), id("handoff-target")],
+  );
+
+  // A handed-off source with loaded visible delegated children keeps its subtree intact alongside the target.
+  const child = row("delegated-child", "handoff-source");
+  const loadedChildrenForest = deriveThreadForest(catalog(source, child, target), state, new Map());
+  assert.deepEqual(
+    loadedChildrenForest.map((node) => node.id),
+    [id("handoff-source"), id("handoff-target")],
+  );
+  assert.deepEqual(
+    loadedChildrenForest[0]?.tree?.children.map((node) => node.id),
+    [id("delegated-child")],
+  );
+
+  // Even when delegated children are archived under the default filter, the handed-off source stays visible.
+  const archivedChildForest = deriveThreadForest(
+    catalog(source, child, target),
+    { ...state, archivedSessionIds: [id("delegated-child")] },
+    new Map(),
+  );
+  assert.deepEqual(
+    archivedChildForest.map((node) => node.id),
+    [id("handoff-source"), id("handoff-target")],
   );
 });

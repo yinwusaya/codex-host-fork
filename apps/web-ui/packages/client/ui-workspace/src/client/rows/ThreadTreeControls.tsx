@@ -10,7 +10,7 @@ import {
 } from "react";
 import type { WorkspaceBrowserProps } from "../contract/slots.ts";
 import { useThreadTreeView } from "./ThreadTreeView.tsx";
-import { threadChildrenOverflowKey } from "../thread-tree.ts";
+import { threadChildrenMoreInfo, threadChildrenOverflowKey } from "../thread-tree.ts";
 import type { SessionNode } from "../tree.ts";
 import css from "./ThreadTreeControls.module.css";
 import { threadTreeSummary } from "./thread-tree-presentation.ts";
@@ -40,14 +40,18 @@ function ThreadChildrenMoreButton({
   parentId,
   parentRowKey,
   depth,
-  hiddenCount,
+  remainingCount,
+  loading,
+  retry,
   onShowMore,
   t,
 }: {
   parentId: string;
   parentRowKey: string;
   depth: number;
-  hiddenCount: number;
+  remainingCount: number;
+  loading: boolean;
+  retry: boolean;
   onShowMore: () => void;
   t: WorkspaceBrowserProps["t"];
 }) {
@@ -63,6 +67,13 @@ function ThreadChildrenMoreButton({
       }
     };
   }, [parentRowKey]);
+  const label = loading
+    ? t("threadTree.loadingMore")
+    : retry
+      ? t("threadTree.retryMore")
+      : remainingCount > 0
+        ? t("threadTree.showMore", { n: remainingCount })
+        : t("threadTree.loadMore");
   return (
     <button
       ref={buttonRef}
@@ -71,6 +82,8 @@ function ThreadChildrenMoreButton({
       data-row-key={threadChildrenOverflowKey(parentId, parentRowKey)}
       data-thread-parent={parentId}
       data-thread-children-more={parentId}
+      disabled={loading}
+      aria-busy={loading || undefined}
       tabIndex={-1}
       style={{ "--dsh-thread-indent": `${Math.min(depth + 1, 3) * 24}px` } as CSSProperties}
       onClick={(event) => {
@@ -78,7 +91,7 @@ function ThreadChildrenMoreButton({
         onShowMore();
       }}
     >
-      {t("threadTree.showMore", { n: hiddenCount })}
+      {label}
     </button>
   );
 }
@@ -96,6 +109,7 @@ function ThreadTreeBranch({
   const {
     expansion,
     childWindow,
+    childrenLoadState,
     showMoreChildren,
     stylePrompt,
     dismissStylePrompt,
@@ -107,6 +121,12 @@ function ThreadTreeBranch({
   const depth = node.tree?.depth ?? 0;
   const children = node.tree?.children ?? [];
   const visible = expanded && children.length > 0 ? childWindow(node.id, children) : null;
+  const moreInfo = threadChildrenMoreInfo(
+    node,
+    visible?.hiddenCount ?? 0,
+    childrenLoadState(node.id),
+  );
+  const hasGroupContent = children.length > 0 || moreInfo.visible;
   return (
     <div className={css.branch} data-thread-branch={node.id}>
       <ChildGroupContext.Provider value={groupId}>{renderRow(node)}</ChildGroupContext.Provider>
@@ -125,7 +145,7 @@ function ThreadTreeBranch({
           t={t}
         />
       )}
-      {children.length > 0 && (
+      {hasGroupContent && (
         <div
           id={groupId}
           role="group"
@@ -134,18 +154,28 @@ function ThreadTreeBranch({
           className={css.children}
           style={{ "--dsh-thread-guide-indent": `${Math.min(depth, 3) * 24}px` } as CSSProperties}
         >
-          {visible !== null && (
+          {expanded && (
             <>
-              <ThreadTreeRows roots={visible.rows} rowKeyOf={rowKeyOf}>
-                {renderRow}
-              </ThreadTreeRows>
-              {visible.hiddenCount > 0 && (
+              {visible !== null && (
+                <ThreadTreeRows roots={visible.rows} rowKeyOf={rowKeyOf}>
+                  {renderRow}
+                </ThreadTreeRows>
+              )}
+              {moreInfo.visible && (
                 <ThreadChildrenMoreButton
                   parentId={node.id}
                   parentRowKey={rowKeyOf(node.id)}
                   depth={depth}
-                  hiddenCount={visible.hiddenCount}
-                  onShowMore={() => showMoreChildren(node.id)}
+                  remainingCount={moreInfo.remainingCount}
+                  loading={moreInfo.loading}
+                  retry={moreInfo.retry}
+                  onShowMore={() =>
+                    showMoreChildren(node.id, {
+                      localHiddenCount: visible?.hiddenCount ?? 0,
+                      loadedDirectChildrenCount: children.length,
+                      needsServerFetch: moreInfo.needsServerFetch,
+                    })
+                  }
                   t={t}
                 />
               )}
@@ -159,11 +189,13 @@ function ThreadTreeBranch({
 
 export function ThreadTreeSummary({
   node,
+  count,
   title,
   toggle,
   t,
 }: {
   node: SessionNode;
+  count: number;
   title: string;
   toggle: () => void;
   t: WorkspaceBrowserProps["t"];
@@ -181,8 +213,9 @@ export function ThreadTreeSummary({
     };
   }, []);
   const tree = node.tree;
-  if (!tree || tree.descendantCount === 0) return null;
-  const summary = threadTreeSummary(tree.descendantCount, tree.activity, t);
+  if (count === 0) return null;
+  const activity = tree?.activity ?? { running: 0, pendingInteraction: 0, completed: 0 };
+  const summary = threadTreeSummary(count, activity, t);
   return (
     <button
       ref={buttonRef}
@@ -202,7 +235,7 @@ export function ThreadTreeSummary({
         toggle();
       }}
     >
-      <ThreadTreeSummaryContent count={tree.descendantCount} activity={tree.activity} t={t} />
+      <ThreadTreeSummaryContent count={count} activity={activity} t={t} />
     </button>
   );
 }

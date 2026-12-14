@@ -232,6 +232,8 @@ export async function rendererRemoteSession(
         ...(operation.harnessId === "codex" && operation.permissionModeId
           ? { permissions: operation.permissionModeId }
           : {}),
+        ...(operation.roleSlug ? { roleSlug: operation.roleSlug } : {}),
+        ...(operation.thinkingOptionId === null ? { thinkingOptionId: null } : {}),
         ...(operation.serviceTier ? { serviceTier: operation.serviceTier } : {}),
         ...(operation.reasoningEffort
           ? { config: { model_reasoning_effort: operation.reasoningEffort } }

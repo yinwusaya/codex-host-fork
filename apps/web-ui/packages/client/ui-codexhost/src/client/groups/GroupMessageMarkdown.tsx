@@ -1,6 +1,7 @@
 /** Markdown rendering, path validation, and image URL resolution for Group Chat messages. */
 import { memo, useCallback, useMemo, type ReactNode } from "react";
-import { REMOTE_PEER_FILE_PROXY_PATH, type GroupRoom } from "@codexhost/shared-contracts";
+import { REMOTE_PEER_FILE_PROXY_PATH } from "@codexhost/shared-contracts/remote-peers";
+import type { GroupRoom } from "@codexhost/shared-contracts";
 import { fileMediaUrl, resolveWorkspacePath } from "@deepseek-ai/dsh-util-workspace-path";
 import {
   classifyLinkPath,
@@ -10,6 +11,7 @@ import {
   type MarkdownLabels,
   type MarkdownLinkMenuTarget,
   type MarkdownPathImages,
+  type MarkdownResponseAnnotations,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import { isGroupAttachmentsEnabled } from "./api.ts";
 
@@ -117,6 +119,7 @@ export const AgentMessageMarkdown = memo(function AgentMessageMarkdown({
   hideLocalFileActions,
   mdLabels,
   imageLabels,
+  responseAnnotations,
   expandCodeLabel,
   collapseCodeLabel,
   onOpenExternalLink,
@@ -141,6 +144,7 @@ export const AgentMessageMarkdown = memo(function AgentMessageMarkdown({
     readonly dialog: string;
     readonly close: string;
   };
+  readonly responseAnnotations?: MarkdownResponseAnnotations | undefined;
   readonly expandCodeLabel: (count: number) => string;
   readonly collapseCodeLabel: string;
   readonly onOpenExternalLink: (href: string) => void;
@@ -251,6 +255,7 @@ export const AgentMessageMarkdown = memo(function AgentMessageMarkdown({
         labels={mdLabels}
         pathImages={pathImages}
         fileCitations={fileCitations}
+        responseAnnotations={responseAnnotations}
       />
     </MarkdownDelegateProvider>
   );

@@ -338,6 +338,7 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     };
     const disconnectViewport = viewport.connect({
       scroll: (scroll) => {
+        if (!content.current.opened) return;
         recordBaseline(scroll.metrics);
         reading.onScroll(scroll);
         if (content.current.input.hydrationPriorityRef !== undefined) {
@@ -366,6 +367,7 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
         }
       },
       olderIntent: () => {
+        if (!content.current.opened) return;
         if (content.current.input.tailHydrating === true) {
           if (reading.followingTail) {
             if (flushHydration(true)) return;
@@ -379,6 +381,7 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
         queueOlder();
       },
       scrollEnd: () => {
+        if (!content.current.opened) return;
         reading.onScrollEnd();
         navigation.readerSettled();
         recordBaseline();
@@ -386,10 +389,14 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
       interact: () => {
         navigation.cancel();
       },
-      resize: () => {
-        if (!navigation.contentCommitted()) reading.onResize();
+      resize: (widthChanged) => {
+        if (!content.current.opened) return;
+        if (!navigation.contentCommitted()) reading.onResize(widthChanged);
         navigation.reconcile();
         recordBaseline();
+      },
+      beforeDetach: () => {
+        if (content.current.opened) reading.flushForDetach();
       },
     });
     const disconnectReading = reading.connect((sample) => {

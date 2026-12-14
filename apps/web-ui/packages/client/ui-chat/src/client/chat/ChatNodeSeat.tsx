@@ -16,7 +16,6 @@ import type { ChatNodeStore } from "../contract/snapshot.ts";
 import {
   TURN_PROCESS_INDEPENDENT_KINDS,
   isIndependentProcessTool,
-  turnProcessAlwaysOpen,
 } from "../contract/turn-process.ts";
 import { storedTurnProcessEntry } from "../stores.ts";
 import { useNearViewport } from "./near-viewport.ts";
@@ -259,6 +258,7 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   revealNodeKey,
   hiddenByAncestor,
   deferParentHydrated,
+  readOnly,
   groupPart,
   nodeStore,
   useChatNode,
@@ -293,8 +293,7 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
       ? storedEntry
       : undefined;
   const liveProcess = processPresentation !== undefined && !processPresentation.turnClosed;
-  const interleavedInput = processPresentation?.hasInterleavedInput === true;
-  const alwaysOpen = liveProcess || interleavedInput || turnProcessAlwaysOpen(routedNode);
+  const alwaysOpen = processPresentation?.alwaysOpen === true;
   const processOpen = alwaysOpen || processEntry !== undefined;
   const setOpen = useCallback(
     (open: boolean) => {
@@ -312,39 +311,41 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
     foldCompleted &&
     processPresentation.turn === processSpec.turn &&
     (processPresentation.turnStarted || processPresentation.turnClosed);
-  const processAnswer =
+  const answerResponse =
     routedNode !== undefined &&
     processWindowReady &&
     !liveProcess &&
     groupPart !== "reasoning" &&
     routedNode.kind === "assistant-step" &&
-    routedNode.data.step === processSpec.answerStep;
+    processSpec.answerSteps.includes(routedNode.data.step);
+  const lastAnswerResponse =
+    answerResponse && routedNode !== undefined && routedNode.data.step === processSpec.answerStep;
   // Live rows retain their first-token anchor, not their later settlement seq.
   const processMember =
     routedNode !== undefined &&
     processWindowReady &&
-    !processAnswer &&
+    !answerResponse &&
     !TURN_PROCESS_INDEPENDENT_KINDS.has(routedNode.kind) &&
     !isIndependentProcessToolNode(routedNode) &&
     routedNode.anchorSeq >= processSpec.processStartSeq;
-  const ownsDisclosure = routedNode?.kind === "turn-process" || processAnswer;
-  const foldable = processWindowReady && (liveProcess || processMember || ownsDisclosure);
+  const ownsDisclosure = routedNode?.kind === "turn-process" || lastAnswerResponse;
+  const foldable =
+    processWindowReady && (liveProcess || processMember || answerResponse || ownsDisclosure);
   const turnProcess = useMemo(
     () =>
       processSpec === undefined
         ? undefined
         : {
             spec: processSpec,
-            foldable,
+            foldable: foldable && !alwaysOpen,
             hasContent:
-              !interleavedInput &&
-              (processPresentation?.hasExternalProcess === true || processSpec.inlineReasoning),
+              processPresentation?.hasExternalProcess === true || processSpec.inlineReasoning,
             open: processOpen,
             setOpen,
           },
     [
       foldable,
-      interleavedInput,
+      alwaysOpen,
       processOpen,
       processSpec,
       processPresentation?.hasExternalProcess,
@@ -353,7 +354,7 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   );
   const controllerInactive = routedNode?.kind === "turn-process" && foldCompleted && !foldable;
   const compactAnswer =
-    processAnswer && foldable && processPresentation.compactAnswer && !processOpen;
+    lastAnswerResponse && foldable && processPresentation.compactAnswer && !processOpen;
   const processHidden = controllerInactive || (foldable && processMember && !processOpen);
   const searchableHidden = isSearchableHiddenSupported();
   const revealProcess = useCallback(() => {
@@ -441,6 +442,7 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
       node === undefined
         ? null
         : {
+            ...(readOnly === undefined ? {} : { readOnly }),
             ...(groupPart === undefined ? {} : { groupPart }),
             cwd,
             openFile,
@@ -458,6 +460,7 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
           },
     [
       node,
+      readOnly,
       groupPart,
       cwd,
       openFile,

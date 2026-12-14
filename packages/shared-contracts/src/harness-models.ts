@@ -52,6 +52,23 @@ export function sameHarnessModelRef(
   return left?.id === right?.id && left?.serviceTier === right?.serviceTier;
 }
 
+const BLACKBOX_DEFAULT_MODEL_HARNESS_IDS = new Set<string>(["antigravity"]);
+
+/**
+ * Whether a Harness's pre-session default model is concrete and reliably matches
+ * what a new Thread created without an explicit model will use.
+ */
+export function isKnownHarnessDefaultModel(
+  harnessId: string,
+  modelId: string | undefined,
+): boolean {
+  if (BLACKBOX_DEFAULT_MODEL_HARNESS_IDS.has(harnessId)) return false;
+  const trimmed = modelId?.trim();
+  if (!trimmed) return false;
+  const baseId = trimmed.split("\u001f", 1)[0]?.trim() ?? "";
+  return baseId.length > 0 && baseId.toLowerCase() !== "default";
+}
+
 /** String key for UI controls that cannot carry a Ref object. */
 export function harnessModelRefKey(ref: HarnessModelRef): string {
   return ref.serviceTier === undefined ? ref.id : `${ref.id}\u001f${ref.serviceTier}`;
@@ -290,6 +307,8 @@ export const harnessSessionCapabilitiesSchema = z
       .optional(),
     /** True only when `turn.steer` delivers input into the active Turn through a native primitive. */
     steer: z.boolean().optional(),
+    /** The live Session reports its own automatic title through `session.title.changed`. */
+    nativeAutoTitle: z.boolean().optional(),
     /**
      * True when the native plan (task list) outlives the Turn that changed it, so a reopened
      * Thread gets its latest plan again. Otherwise a plan stays with the Turn that made it.
@@ -388,7 +407,10 @@ export type HarnessInspectParams = z.infer<typeof harnessInspectParamsSchema>;
 /** Host notification: an availability probe changed or dropped a Harness's cached answer. */
 export const HARNESS_INSPECTION_CHANGED_METHOD = "codexhost/harness/inspection/changed";
 export const harnessInspectionChangedParamsSchema = z
-  .object({ harnessId: harnessIdSchema })
+  .object({
+    harnessId: harnessIdSchema,
+    directoryChanged: z.boolean().optional(),
+  })
   .strict();
 
 export const harnessWebUiOpenParamsSchema = z
@@ -458,6 +480,7 @@ const externalThreadInspectionSchema = z.object({
   /** Live Session catalog when it, not the Adapter inspection, contains `effectiveModel`. */
   catalog: harnessModelCatalogSchema.optional(),
   history: harnessHistoryCapabilitiesSchema,
+  nativeAutoTitle: z.literal(true).optional(),
   usage: threadUsageSnapshotSchema.optional(),
   handoff: threadHandoffMetadataSchema.optional(),
   roleSnapshot: threadRoleSnapshotSchema.optional(),
@@ -475,6 +498,7 @@ export type ThreadInspection = z.infer<typeof threadInspectionSchema>;
 export const threadOwnershipListParamsSchema = z
   .object({
     threadIds: z.array(hostThreadIdSchema).min(1).max(THREAD_OWNERSHIP_LIST_MAX_LENGTH),
+    includeRoleSnapshots: z.boolean().optional(),
   })
   .strict()
   .superRefine(({ threadIds }, context) => {
@@ -497,6 +521,7 @@ const codexThreadOwnershipSchema = z
   .object({
     threadId: hostThreadIdSchema,
     owner: z.literal("codex"),
+    roleSnapshot: threadRoleSnapshotSchema.optional(),
   })
   .strict();
 
@@ -505,6 +530,7 @@ const externalThreadOwnershipSchema = z
     threadId: hostThreadIdSchema,
     owner: z.literal("external"),
     harnessId: z.string().max(256).pipe(harnessIdSchema),
+    roleSnapshot: threadRoleSnapshotSchema.optional(),
   })
   .strict();
 
