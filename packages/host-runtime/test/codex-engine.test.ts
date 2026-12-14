@@ -264,8 +264,12 @@ describe("official Codex discovery and channel classification", () => {
     const caskBin = path.join(root, "homebrew", "Caskroom", "codex", "0.165.0", codexBinaryName);
     const linkedBin = path.join(root, "bin", codexBinaryName);
     await createFakeExecutable(caskBin, "codex-cli 0.165.0");
-    await mkdir(path.dirname(linkedBin), { recursive: true });
-    await symlink(caskBin, linkedBin);
+    if (isWin32) {
+      await symlink(path.dirname(caskBin), path.dirname(linkedBin), "junction");
+    } else {
+      await mkdir(path.dirname(linkedBin), { recursive: true });
+      await symlink(caskBin, linkedBin);
+    }
 
     const discovered = await discoverOfficialCodexExecutable(
       "",

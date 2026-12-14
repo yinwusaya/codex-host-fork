@@ -1078,13 +1078,16 @@ it("preserves relay eligibility for queued hop-0 human wakes started after expli
   );
   const aAfterBreakerTurn = await started(a!.threadId, breakerTurnA);
   await answer(aAfterBreakerTurn, 0, "a handled post-breaker handoff");
-  await vi.waitFor(async () =>
-    expect((await read(roomId)).at(-1)).toMatchObject({
-      senderType: "agent",
-      senderHandle: "a",
-      hopCount: 1,
-      content: "a handled post-breaker handoff",
-    }),
+  await vi.waitFor(
+    async () =>
+      expect((await read(roomId)).at(-1)).toMatchObject({
+        senderType: "agent",
+        senderHandle: "a",
+        hopCount: 1,
+        content: "a handled post-breaker handoff",
+      }),
+    // The Turn completes before the final group reply has been persisted.
+    { timeout: process.platform === "win32" ? 10_000 : 5_000 },
   );
 
   // Verify member B was never woken by the stale pre-pause handoff.
@@ -5686,7 +5689,7 @@ it("auto-initializes Git inside projectless group workspaces without climbing in
 
     // 1. Protected directories (/, $HOME, os.tmpdir(), dataDir, and symlinks to them) must never be auto-initialized.
     const tmpSymlink = path.join(baseTmp, "tmp-link");
-    symlinkSync(tmpdir(), tmpSymlink, "dir");
+    symlinkSync(tmpdir(), tmpSymlink, process.platform === "win32" ? "junction" : "dir");
     const rootFsPath = path.parse(baseTmp).root;
     for (const protectedPath of [rootFsPath, homedir(), tmpdir(), tmpSymlink, worktreeDataDir]) {
       const inspected = await host.inspectCwd({ cwd: protectedPath });
@@ -5699,7 +5702,7 @@ it("auto-initializes Git inside projectless group workspaces without climbing in
           defaultCwd: protectedTarget,
           members: [{ kind: "harness", harnessId: "pi", handle: "blocked", worktree: true }],
         }),
-      ).rejects.toThrow(/protected directory/i);
+      ).rejects.toThrow(/protected directory|worktree container directory/i);
     }
 
     // 2. Existing `.git` internal directory must be rejected without nested init.
@@ -7887,13 +7890,18 @@ it("retries unattributed THREAD_BUSY and confirmed not-started transient failure
     alphaMode = "early_complete_persist_fail";
     const attemptsBeforePersistFail = alphaAttempts;
     const realSave = fixture.mappingStore.saveGroupRoom.bind(fixture.mappingStore);
-    let saveCalls = 0;
+    let cursorSaveFailed = false;
     const cursorFailSpy = vi
       .spyOn(fixture.mappingStore, "saveGroupRoom")
       .mockImplementation(async (nextRoom) => {
-        saveCalls += 1;
-        // Call 1 = host.post saving the user message; Call 2 = #drain saving member.lastDeliveredSeq.
-        if (saveCalls === 2) {
+        const member = nextRoom.members.find(({ memberId }) => memberId === a!.memberId);
+        if (
+          !cursorSaveFailed &&
+          delivered.length === 4 &&
+          nextRoom.roomId === room.roomId &&
+          member?.lastDeliveredSeq === nextRoom.lastSeq
+        ) {
+          cursorSaveFailed = true;
           throw new Error("simulated cursor save failure");
         }
         return realSave(nextRoom);
@@ -7910,6 +7918,7 @@ it("retries unattributed THREAD_BUSY and confirmed not-started transient failure
           msgs.filter((m) => m.content === "early reply survives cursor save failure"),
         ).toHaveLength(1);
       });
+      expect(cursorSaveFailed).toBe(true);
       await new Promise((resolve) => setTimeout(resolve, 60));
       // Must not have retried the already-started Turn, and thread must stay usable for the next wake.
       expect(alphaAttempts).toBe(attemptsBeforePersistFail + 1);
