@@ -1333,7 +1333,7 @@ describe("CNB release sync end-to-end", () => {
 describe("CNB release workflow wiring", () => {
   const repoRoot = path.resolve(import.meta.dirname, "../..");
 
-  it("generates release-manifest.json in publish-release and runs isolated sync-cnb-release job", async () => {
+  it("keeps fork publication on GitHub without automatic CNB sync", async () => {
     const releaseWorkflow = await readFile(
       path.join(repoRoot, ".github/workflows/release-packages.yml"),
       "utf8",
@@ -1347,28 +1347,13 @@ describe("CNB release workflow wiring", () => {
     );
     expect(publishCheckout.with.ref).toBe("${{ needs.prepare.outputs.automation_sha }}");
     expect(publishCheckout.with["sparse-checkout"]).toContain("packages/repository-automation");
-    expect(publishCheckout.with["sparse-checkout"]).toContain("scripts/release");
-
     const publishStep = publishJob.steps.find(
       (step) => step.name === "Validate artifacts and publish the release",
     );
-    expect(publishStep.run).toContain(".release-automation/scripts/release/release-manifest.mjs");
-    expect(publishStep.run).toContain("--json isPrerelease --jq .isPrerelease");
-    expect(publishStep.run).toContain('files+=("release-metadata/release-manifest.json")');
-    expect(publishJob.steps.some((step) => step.with?.name === "release-manifest")).toBe(true);
-
-    expect(cnbJob.needs).toEqual(["prepare", "publish-release"]);
-    expect(cnbJob["continue-on-error"]).toBe(true);
-    const cnbCheckout = cnbJob.steps.find((step) =>
-      String(step.uses ?? "").startsWith("actions/checkout@"),
-    );
-    expect(cnbCheckout.with.ref).toBe("${{ needs.prepare.outputs.automation_sha }}");
-    expect(cnbCheckout.with["sparse-checkout"]).toContain("scripts/release");
-
-    const cnbSyncStep = cnbJob.steps.find((step) => step.name === "Sync release assets to CNB");
-    expect(cnbSyncStep.env.CNB_TOKEN).toBe("${{ secrets.CNB_TOKEN }}");
-    expect(cnbSyncStep.env.CNB_REPO_SLUG).toContain("secrets.CNB_REPO_SLUG");
-    expect(cnbSyncStep.run).toContain("scripts/release/sync-cnb.mjs");
+    expect(publishStep.run).toContain('gh release create "$TAG"');
+    expect(publishStep.run).toContain('gh release upload "$TAG"');
+    expect(publishStep.run).not.toContain("sync-cnb.mjs");
+    expect(cnbJob).toBeUndefined();
   });
 
   it("provides manual workflow_dispatch backfill workflow for existing GitHub Releases", async () => {
