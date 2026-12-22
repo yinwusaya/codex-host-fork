@@ -834,6 +834,10 @@ class OpenCodeHarnessSession implements HarnessSession, OpenCodeTransportListene
       if (active) void this.#reconcileAndFinish(active);
       return;
     }
+    if (event.type === "session.compacted" && event.properties.sessionID === this.#session.id) {
+      if (active) this.#completePendingCompactions(active);
+      return;
+    }
     if (event.type === "message.updated") {
       const info = event.properties.info;
       // OpenCode 1.2.x emits sessionID only on properties.info without an outer properties.sessionID.
@@ -937,6 +941,7 @@ class OpenCodeHarnessSession implements HarnessSession, OpenCodeTransportListene
       // typed seed so the first delta can be projected before the final full-text update.
       const existing = active.items.get(part.id);
       if (!existing) {
+        this.#completePendingCompactions(active);
         const item: HostAgentMessageItem | HostReasoningItem =
           part.type === "text"
             ? { type: "agentMessage", itemId: hostItemIdSchema.parse(part.id), text: part.text }
@@ -1007,6 +1012,7 @@ class OpenCodeHarnessSession implements HarnessSession, OpenCodeTransportListene
     }
     let live = active.items.get(part.id);
     if (!live) {
+      this.#completePendingCompactions(active);
       const item: HostToolExecutionItem = {
         type: "toolExecution",
         itemId: hostItemIdSchema.parse(part.id),
@@ -1291,6 +1297,14 @@ class OpenCodeHarnessSession implements HarnessSession, OpenCodeTransportListene
       if (active.reconcilePending && this.#active === active && !active.finished) {
         active.reconcilePending = false;
         void this.#reconcileAndFinish(active);
+      }
+    }
+  }
+
+  #completePendingCompactions(active: ActiveTurn): void {
+    for (const [key, live] of active.items) {
+      if (live.item.type === "contextCompaction" && !live.completed) {
+        this.#completeLiveItem(active, key, { status: "succeeded" });
       }
     }
   }
@@ -1595,15 +1609,15 @@ export class OpenCodeAdapter implements HarnessAdapter {
       };
     }
     const cwd = input.cwd ?? process.cwd();
-    const inFlight = this.#inspectionInFlight.get(cwd);
     if (input.refresh) {
       this.#inspectionCache.clear();
       this.#inspectionInFlight.clear();
-      if (inFlight) this.#inspectionInFlight.set(cwd, inFlight);
+    } else {
+      const inFlight = this.#inspectionInFlight.get(cwd);
+      if (inFlight) return inFlight;
+      const cached = this.#inspectionCache.get(cwd);
+      if (cached) return cached;
     }
-    if (inFlight) return inFlight;
-    const cached = this.#inspectionCache.get(cwd);
-    if (cached) return cached;
     const inspection = this.#inspectCwd(cwd).then((result) => {
       if (result.status === "ready" && this.#inspectionInFlight.get(cwd) === inspection)
         this.#inspectionCache.set(cwd, result);
