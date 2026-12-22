@@ -166,7 +166,7 @@ describe("release version preparation", () => {
         );
         await writeFile(
           path.join(shellDir, "tauri.conf.json"),
-          `${JSON.stringify({ productName: "CodexHost", version: "0.0.0" }, null, 2)}\n`,
+          '{\n  "productName": "CodexHost",\n  "version": "0.0.0",\n  "icon": ["app.ico", "tray.png"]\n}\n',
         );
 
         const prepared = await prepareReleaseVersion({ root, version: "0.25.0" });
@@ -186,6 +186,9 @@ describe("release version preparation", () => {
         expect(shellLock).toContain('name = "codexhost-example"\nversion = "0.25.0"');
         expect(shellLock).toContain('name = "codexhost-shell"\nversion = "0.25.0"');
         expect(shellLock).toContain('name = "third-party"\nversion = "0.0.0"');
+        expect(await readFile(path.join(shellDir, "tauri.conf.json"), "utf8")).toContain(
+          '"icon": ["app.ico", "tray.png"]',
+        );
         expect((await readJson(path.join(shellDir, "tauri.conf.json"))).version).toBe("0.25.0");
       } finally {
         await rm(root, { recursive: true, force: true });

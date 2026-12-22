@@ -20,6 +20,8 @@ import {
   createNpmReleaseAvailability,
   fetchLatestCnbRelease,
   fetchLatestGitHubManifestRelease,
+  fetchLatestGitHubRelease,
+  fetchLatestGitHubReleaseWithGitHubCli,
   fetchLatestNpmRelease,
   fetchLatestRelease,
   formatUpdateError,

@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import { format } from "prettier";
 import { pathToFileURL } from "node:url";
 
 import { validateReleaseVersion } from "../../packages/repository-automation/index.mjs";
@@ -213,7 +214,10 @@ export async function prepareReleaseVersion({ version, root = repositoryRoot }) 
     nextShellCargoSource = updateCargoPackageVersion(shellCargoSource, releaseVersion);
     const tauriConf = parseJson(shellTauriConfSource, DESKTOP_SHELL_TAURI_CONF);
     tauriConf.version = releaseVersion;
-    nextShellTauriConfSource = `${JSON.stringify(tauriConf, null, 2)}\n`;
+    nextShellTauriConfSource = await format(JSON.stringify(tauriConf), {
+      ...manifest.prettier,
+      parser: "json",
+    });
   }
 
   try {
