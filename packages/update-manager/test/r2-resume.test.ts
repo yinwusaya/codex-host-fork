@@ -261,7 +261,7 @@ describe(".part cross-mirror Range resume and low-speed watchdog", () => {
     for (let i = 0; i < payload.length; i += 1) payload[i] = i & 0xff;
 
     let slowStreamAborted = false;
-    let slowBytesDelivered = 0;
+    let slowBytesWritten = 0;
     let fastResumeRange: string | null = null;
 
     const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -306,7 +306,6 @@ describe(".part cross-mirror Range resume and low-speed watchdog", () => {
             }
             const next = payload.subarray(offset, Math.min(payload.length, offset + 32));
             offset += next.length;
-            slowBytesDelivered = offset;
             controller.enqueue(next);
           },
           cancel() {
@@ -320,6 +319,9 @@ describe(".part cross-mirror Range resume and low-speed watchdog", () => {
       }
       if (url === r2Url) {
         fastResumeRange = range;
+        expect(await readFile(`${destination}.part`)).toEqual(
+          payload.subarray(0, slowBytesWritten),
+        );
         const match = /^bytes=(\d+)-$/u.exec(range ?? "");
         const start = match ? Number(match[1]) : 0;
         const rest = payload.subarray(start);
@@ -338,7 +340,13 @@ describe(".part cross-mirror Range resume and low-speed watchdog", () => {
     const result = await downloadArtifact(
       { url: cnbUrl, alternateUrls: [r2Url], sha256: sha256(payload), size: payload.length },
       destination,
-      undefined,
+      async ({ downloadedBytes }) => {
+        if (fastResumeRange === null) slowBytesWritten = downloadedBytes;
+        // Let the stream buffer another chunk before the watchdog switches mirrors.
+        if (downloadedBytes === 32 && !slowStreamAborted) {
+          await new Promise((resolve) => setTimeout(resolve, 110));
+        }
+      },
       {
         fetch: fetchImpl,
         probeTimeoutMs: 250,
@@ -349,9 +357,9 @@ describe(".part cross-mirror Range resume and low-speed watchdog", () => {
     );
 
     expect(slowStreamAborted).toBe(true);
-    expect(slowBytesDelivered).toBeGreaterThan(0);
-    expect(slowBytesDelivered).toBeLessThan(payload.length);
-    expect(fastResumeRange).toBe(`bytes=${slowBytesDelivered}-`);
+    expect(slowBytesWritten).toBeGreaterThan(0);
+    expect(slowBytesWritten).toBeLessThan(payload.length);
+    expect(fastResumeRange).toBe(`bytes=${slowBytesWritten}-`);
     expect(result).toEqual({ bytes: payload.length, finalUrl: r2Url });
     expect(await readFile(destination)).toEqual(payload);
     expect(await readdir(root)).toEqual(["watchdog-resumed.dmg"]);

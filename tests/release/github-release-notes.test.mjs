@@ -229,33 +229,23 @@ describe("github release notes template rendering", () => {
     expect(validation.success).toBe(true);
   });
 
-  it("wires release-packages.yml so release-manifest uses raw notes while GitHub & CNB use rendered notes", async () => {
+  it("publishes the fork's approved tag notes directly to GitHub without upstream download links or CNB sync", async () => {
     const repoRoot = path.resolve(import.meta.dirname, "../..");
     const workflowText = await readFile(
       path.join(repoRoot, ".github/workflows/release-packages.yml"),
       "utf8",
     );
-    const parsed = parseYaml(workflowText);
-    const publishStep = parsed.jobs["publish-release"].steps.find(
+    const { jobs } = parseYaml(workflowText);
+    const prepare = jobs.prepare.steps.find((step) => step.id === "release");
+    expect(prepare.with.script).toContain("await writeFile('release-notes.md', result.notes)");
+    const publish = jobs["publish-release"].steps.find(
       (step) => step.name === "Validate artifacts and publish the release",
     );
-    expect(publishStep.run).toContain("--notes-file release-metadata/release-notes.md");
-    expect(publishStep.run).toContain(
-      "node .release-automation/scripts/release/render-github-release-notes.mjs",
-    );
-    expect(publishStep.run).toContain("--output release-metadata/github-release-notes.md");
-    expect(publishStep.run).toContain("--notes-file release-metadata/github-release-notes.md");
-
-    const cnbRenderStep = parsed.jobs["sync-cnb-release"].steps.find(
-      (step) => step.name === "Render release notes for CNB",
-    );
-    expect(cnbRenderStep.run).toContain("scripts/release/render-github-release-notes.mjs");
-    expect(cnbRenderStep.run).toContain("--output release-metadata/github-release-notes.md");
-
-    const cnbSyncStep = parsed.jobs["sync-cnb-release"].steps.find(
-      (step) => step.name === "Sync release assets to CNB",
-    );
-    expect(cnbSyncStep.run).toContain("scripts/release/sync-cnb.mjs");
-    expect(cnbSyncStep.run).toContain("--notes-file release-metadata/github-release-notes.md");
+    expect(publish.run.match(/--notes-file \S+/gu)).toEqual([
+      "--notes-file release-metadata/release-notes.md",
+    ]);
+    expect(publish.run).toContain('gh release create "$TAG"');
+    expect(workflowText).not.toContain("render-github-release-notes.mjs");
+    expect(jobs).not.toHaveProperty("sync-cnb-release");
   });
 });
