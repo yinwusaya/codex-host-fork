@@ -22,7 +22,6 @@ import {
   DROPPED_FOLDER_RESOLVE_METHOD,
   harnessConfigurationStateSchema,
   harnessInspectParamsSchema,
-  harnessModelRefFromKey,
   hostThreadIdSchema,
   REMOTE_PEER_HOST_ID_PREFIX,
   RELATED_THREADS_FOLLOW_METHOD,
@@ -50,7 +49,6 @@ import {
   type SkillsListResult,
 } from "@codexhost/shared-contracts";
 import { permissionCommand } from "./ch-harness-commands.ts";
-import type { ModelSelection } from "./ch-harness-catalog.ts";
 import { ChInteractions, type ChInteractionsQuestionAnsweredEvent } from "./ch-interactions.ts";
 import { ChThreadHistory } from "./ch-thread-history.ts";
 import { threadListTitle } from "./ch-thread-title.ts";
@@ -86,6 +84,7 @@ import {
 import type { WireEvent } from "./session-log.ts";
 import {
   applyRemoteControls,
+  applyConfirmedConfiguration,
   executeRemoteCommand,
   isEditableThread,
   modelConfiguration,
@@ -151,14 +150,12 @@ import {
 import type { WebGroupsSidebarVisibility } from "./group-sidebar-visibility.ts";
 
 import {
-  PEER_PREFERENCE_WRITE_ATTEMPTS,
   PROXY_NOT_FOUND_HEADERS,
   REMOTE_SESSION_PREFIX as PREFIX,
   assertLocalRelatedRoute,
   hasContentPartType,
   hasNonTextContentPart,
   hostsSchema,
-  isPreferenceRevisionConflict,
   pageSchema,
   peerThreadRow,
   remoteSessionId,
@@ -1095,40 +1092,11 @@ export class RemoteSessions {
       return baseline;
     };
   }
-  /** Peer preferences replace the whole per-Harness entry. Keep the saved mode on Model
-   * changes and retry from the latest revision if another client saves first. */
-  private async rememberPeerSelection(
-    peerSource: PeerThreadSource,
-    selection: ModelSelection,
-    permissionModeId?: string,
-  ): Promise<void> {
-    const { provider, model, reasoningEffort } = selection;
-    const preferences = peerSource.preferences;
-    for (let attempt = 0; ; attempt++) {
-      const { revision, configuration } = await preferences.readForWrite(provider, attempt > 0);
-      try {
-        const mode = permissionModeId ?? configuration?.permissionModeId;
-        await preferences.remember(
-          provider,
-          {
-            model: harnessModelRefFromKey(model),
-            thinkingOptionId: reasoningEffort,
-            ...(mode ? { permissionModeId: mode } : {}),
-          },
-          revision,
-        );
-        return;
-      } catch (error) {
-        if (attempt + 1 >= PEER_PREFERENCE_WRITE_ATTEMPTS || !isPreferenceRevisionConflict(error))
-          throw error;
-      }
-    }
-  }
   private async rememberDraftSelection(draft: RemoteProjectDraft, permissionModeId?: string) {
     const peer = this.peers?.source(draft.target.hostId);
     if (!peer || !draft.selection) return;
     try {
-      await this.rememberPeerSelection(peer, draft.selection, permissionModeId);
+      await peer.preferences.rememberSelection(draft.selection, permissionModeId);
       // The Peer's preference events stay on its own hub.
       for (const candidate of this.drafts.values()) {
         if (candidate.target.hostId === draft.target.hostId) candidate.invalidateCatalog();
@@ -2921,34 +2889,7 @@ export class RemoteSessions {
         entry.controls &&
         (nativePermissionMode === undefined || confirmed?.success)
       ) {
-        // A native permission write does not change Model, Fast or Thinking.
-        // Other writes can affect multiple settings; only keep their confirmed values.
-        const preservedNativeSettings =
-          configuration.owner === "codex" && "permissionModeId" in setting
-            ? {
-                ...(configuration.effectiveModel
-                  ? { effectiveModel: configuration.effectiveModel }
-                  : {}),
-                ...(configuration.effectiveThinkingOptionId
-                  ? { effectiveThinkingOptionId: configuration.effectiveThinkingOptionId }
-                  : {}),
-              }
-            : {};
-        if (!("effectiveModel" in preservedNativeSettings) || confirmed?.data?.effectiveModel)
-          delete entry.controls.nativeModelWithoutTier;
-        entry.controls.configuration = {
-          ...(configuration.owner === "external"
-            ? {
-                owner: "external" as const,
-                harnessId: configuration.harnessId,
-                transportModelId: configuration.transportModelId,
-                history: configuration.history,
-              }
-            : { owner: "codex" as const }),
-          locked: true,
-          ...preservedNativeSettings,
-          ...(confirmed?.success ? confirmed.data : {}),
-        };
+        applyConfirmedConfiguration(entry.controls, configuration, setting, confirmed?.data);
         if (entry.view) applyRemoteControls(entry, entry.view);
       }
     }

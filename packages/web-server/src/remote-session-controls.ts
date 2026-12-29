@@ -402,3 +402,37 @@ export async function executeRemoteCommand(
   await refresh(id).catch(() => undefined);
   return { commandId: randomUUID(), result: { kind: "success", text: mode.label } };
 }
+
+export function applyConfirmedConfiguration(
+  controls: RemoteControls,
+  configuration: ReturnType<typeof modelConfiguration>,
+  setting: RemoteConfigurationSetting,
+  confirmed: HarnessConfigurationState | undefined,
+): void {
+  // A native permission write does not change Model, Fast or Thinking.
+  // Other writes can affect multiple settings; only keep their confirmed values.
+  const preservedNativeSettings =
+    configuration.owner === "codex" && "permissionModeId" in setting
+      ? {
+          ...(configuration.effectiveModel ? { effectiveModel: configuration.effectiveModel } : {}),
+          ...(configuration.effectiveThinkingOptionId
+            ? { effectiveThinkingOptionId: configuration.effectiveThinkingOptionId }
+            : {}),
+        }
+      : {};
+  if (!("effectiveModel" in preservedNativeSettings) || confirmed?.effectiveModel)
+    delete controls.nativeModelWithoutTier;
+  controls.configuration = {
+    ...(configuration.owner === "external"
+      ? {
+          owner: "external" as const,
+          harnessId: configuration.harnessId,
+          transportModelId: configuration.transportModelId,
+          history: configuration.history,
+        }
+      : { owner: "codex" as const }),
+    locked: true,
+    ...preservedNativeSettings,
+    ...confirmed,
+  };
+}
