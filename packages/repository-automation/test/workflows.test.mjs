@@ -68,7 +68,7 @@ describe("workflow and form contracts", () => {
     );
   });
 
-  it("skips docs-only main pushes and gates cross-platform matrices to native changes, schedule, or manual dispatch", async () => {
+  it("runs release checks on main and filters other pushes by the full change range", async () => {
     const workflow = await read(".github/workflows/ci.yml");
     expect(workflow).toMatch(
       /push:\s+branches:\s+- main\s+- dev\s+paths-ignore:\s+- "docs\/\*\*"\s+- "\*\*\/\*\.md"/u,
@@ -80,6 +80,11 @@ describe("workflow and form contracts", () => {
     expect(workflow).toContain(
       '[ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.event_name }}" = "schedule" ]',
     );
+    const filter = workflow.slice(workflow.indexOf("id: filter"), workflow.indexOf("  static:"));
+    expect(filter).toMatch(
+      /\[ "\$GITHUB_EVENT_NAME" = "push" \] && \[ "\$GITHUB_REF" = "refs\/heads\/main" \].*then[^]*?echo "rust=true"[^]*?exit 0\s+fi/u,
+    );
+    expect(filter).toContain('git diff --name-only "${{ github.event.before }}" HEAD');
     expect(workflow).toContain("apps/desktop-shell/");
     expect(workflow).toContain(String.raw`\.github/workflows/(ci|release-packages)\.yml`);
 

@@ -78,7 +78,9 @@ jobs:
             exit 0
           fi
 
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.event_name }}" = "schedule" ]; then
+          # Every eligible main push must supply all release checks for its exact commit.
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.event_name }}" = "schedule" ] ||
+             { [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; }; then
             echo "skip=false" >> "$GITHUB_OUTPUT"
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
             echo "ts=true" >> "$GITHUB_OUTPUT"
@@ -91,7 +93,7 @@ jobs:
             BASE_REF="origin/${{ github.base_ref }}"
             CHANGED=$(git diff --name-only "$BASE_REF...HEAD" || true)
           else
-            CHANGED=$(git diff --name-only HEAD^1 HEAD 2>/dev/null || true)
+            CHANGED=$(git diff --name-only "${{ github.event.before }}" HEAD 2>/dev/null || true)
           fi
 
           if [ -z "$CHANGED" ]; then
@@ -298,7 +300,7 @@ jobs:
 
   # Release and repository maintenance reference these Check job names.
   # Cross-platform native/matrix checks run on Rust/desktop-shell/release/workflow changes,
-  # daily scheduled checks, and manual dispatch.
+  # main pushes, daily scheduled checks, and manual dispatch.
   check:
     name: Check ${{ matrix.os }}
     needs: changes
