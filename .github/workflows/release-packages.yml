@@ -176,12 +176,45 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Install desktop-shell JS build tools
+        if: runner.os != 'Linux'
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: npm --prefix apps/desktop-shell ci --prefer-offline
+
+      - name: Fetch and verify pinned Electron runtime
+        if: runner.os != 'Linux'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'JS'
+          import { execFileSync } from "node:child_process";
+          import { mkdirSync, copyFileSync } from "node:fs";
+          import { electronRuntimeTag, loadElectronRuntimeConfig, requireElectronRuntimeTarget,
+            verifyElectronRuntimeArchive } from "./scripts/release/electron-runtime.mjs";
+          const config = loadElectronRuntimeConfig();
+          const target = requireElectronRuntimeTarget(process.env.TARGET, config);
+          const tag = electronRuntimeTag(config.runtimeVersion, { config });
+          const manifestPath = `desktop-shell-runtime-${target.key}.json`;
+          const archivePath = target.assetName;
+          execFileSync("gh", ["release", "download", tag, "--repo", config.githubRepo,
+            "--pattern", archivePath, "--pattern", manifestPath], { stdio: "inherit" });
+          await verifyElectronRuntimeArchive({ manifestPath, archivePath, targetOrKey: target.key, requirePinned: true });
+          const dir = "build/electron-runtime";
+          mkdirSync(dir, { recursive: true });
+          copyFileSync(manifestPath, dir + "/desktop-shell-runtime.json");
+          execFileSync("tar", ["-xf", archivePath, "-C", dir], { stdio: "inherit" });
+          JS
+
       - name: Build TypeScript prerequisites
         run: npm run build:typescript
 
       - name: Build installer package
         if: runner.os != 'Linux'
-        run: npm run release:package -- --target ${{ matrix.target }}
+        run: npm run release:package -- --target ${{ matrix.target }} --electron-runtime-dir build/electron-runtime
 
       - name: Build npm package from installer outputs
         if: runner.os != 'Linux'

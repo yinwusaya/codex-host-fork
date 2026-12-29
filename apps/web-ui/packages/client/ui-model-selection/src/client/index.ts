@@ -29,7 +29,7 @@ import { ModelDirectoryResolver } from "./service.ts";
 import type { HarnessHandoffControl, ModelSelectInjected, RoleSelectionControl } from "./slots.ts";
 import type { AgentRoleState } from "./roles.ts";
 import { ModelControls } from "./ModelControls.tsx";
-import { en, zh, type ModelKey } from "./locales.ts";
+import { type ModelKey, loaders as localeLoaders } from "./locales.ts";
 import { orderModelProviders } from "./provider-order.ts";
 import { isModelRoute, modelRowSelection } from "./fast-model.ts";
 import type { ThreadRoleSnapshot } from "@codexhost/shared-contracts";
@@ -95,7 +95,11 @@ function optionsOf(directory: ModelDirectoryState, t: TranslateNS<"model">): Sel
     }
   }
   for (const failure of directory.failures.filter(
-    (item) => item.id === directory.current?.provider,
+    (item) =>
+      item.id === directory.current?.provider ||
+      (directory.current === null &&
+        directory.groups.every((group) => group.models.length === 0) &&
+        (directory.boundHarnessId === null || item.id === directory.boundHarnessId)),
   )) {
     rows.push({
       id: `failure/${failure.id}`,
@@ -249,7 +253,7 @@ export const inject = ["commandUi", "locale", "sessions", "slots", "remote", "re
  * @param ctx - client root context.
  */
 export function apply(ctx: ClientContext): void {
-  ctx.effect(() => ctx.locale.register(NS, { zh, en }), "ui-model-selection: dictionaries");
+  ctx.effect(() => ctx.locale.registerLazy(NS, localeLoaders), "ui-model-selection: dictionaries");
 
   // Non-slot faces (the command description, the popup option builder) read
   // through the bound translate; the seat component reads the standard seat.

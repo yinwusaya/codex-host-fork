@@ -7,9 +7,14 @@ import {
   IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
   IconCloseOutlineRegular,
+  IconEditOutlineRegular,
 } from "./icons/index.tsx";
 import { ImageAnnotatorOverlay } from "./ImageAnnotatorOverlay.tsx";
-import type { ImageAnnotatorLabels, ImageLightboxAnnotateProps } from "./image-annotator-core.ts";
+import {
+  DEFAULT_IMAGE_ANNOTATOR_LABELS,
+  type ImageAnnotatorLabels,
+  type ImageLightboxAnnotateProps,
+} from "./image-annotator-core.ts";
 import { useBackDismiss } from "./useModalLayer.ts";
 import { usePresenceExit } from "./usePresenceExit.ts";
 import css from "./ImageLightbox.module.css";
@@ -28,6 +33,8 @@ export interface ImageLightboxLabels {
 
 /** Optional multi-image gallery navigation controls rendered inside the lightbox. */
 export interface ImageLightboxNavigation {
+  /** Stable identifier of the currently displayed item so async URL upgrades preserve annotator state. */
+  itemKey?: string | undefined;
   /** Accessible label for the previous-image button. */
   previousLabel: string;
   /** Accessible label for the next-image button. */
@@ -100,13 +107,16 @@ function bindTouchZoom(view: HTMLElement, image: HTMLImageElement): () => void {
   };
 
   // Browser chrome can resize the viewport while the user is reading a zoomed image.
-  const resize = new ResizeObserver(() => draw(view.getBoundingClientRect()));
-  resize.observe(view);
-  resize.observe(image);
+  const resize =
+    typeof ResizeObserver === "function"
+      ? new ResizeObserver(() => draw(view.getBoundingClientRect()))
+      : null;
+  resize?.observe(view);
+  resize?.observe(image);
   const events = ["touchstart", "touchmove", "touchend", "touchcancel"] as const;
   for (const type of events) view.addEventListener(type, move, { passive: false });
   return () => {
-    resize.disconnect();
+    resize?.disconnect();
     for (const type of events) view.removeEventListener(type, move);
     image.style.removeProperty("transform");
     image.dispatchEvent(new Event("lightboxtransform"));
@@ -169,12 +179,24 @@ export function ImageLightbox({
   const activeOpen = open && (src !== "" || fallback !== undefined);
   const [prevActiveOpen, setPrevActiveOpen] = useState(activeOpen);
   const [sessionId, setSessionId] = useState(activeOpen ? 1 : 0);
+  const [annotatorActive, setAnnotatorActive] = useState(false);
   if (activeOpen !== prevActiveOpen) {
     setPrevActiveOpen(activeOpen);
-    if (activeOpen) setSessionId((current) => current + 1);
+    if (activeOpen) {
+      setSessionId((current) => current + 1);
+      setAnnotatorActive(false);
+    }
   }
   const activeOpenRef = useRef(activeOpen);
   const sessionIdRef = useRef(sessionId);
+  const [annotatorCommitting, setAnnotatorCommitting] = useState(false);
+  const annotatorCommittingRef = useRef(false);
+  const overlayKeyRef = useRef<string | number | null>(null);
+  const handleAnnotatorCommittingChange = (ownerKey: string | number, next: boolean): void => {
+    if (!activeOpenRef.current || overlayKeyRef.current !== ownerKey) return;
+    annotatorCommittingRef.current = next;
+    setAnnotatorCommitting(next);
+  };
   const { mounted, leaving } = usePresenceExit(activeOpen, LIGHTBOX_EXIT_MS);
 
   interface LightboxSnapshot {
@@ -187,33 +209,51 @@ export function ImageLightbox({
   }
 
   const lastSnapshotRef = useRef<LightboxSnapshot | null>(null);
+  const snapshot = activeOpen
+    ? { src, alt, labels, annotate, navigation, fallback }
+    : lastSnapshotRef.current;
+  const annotatable = snapshot?.annotate !== undefined && snapshot.src !== "";
+  const annotatorMounted = annotatable && annotatorActive;
+  const nav = snapshot?.navigation;
+  const overlayKey =
+    snapshot === null
+      ? null
+      : nav !== undefined
+        ? `${sessionId}:${nav.itemKey ?? snapshot.src}`
+        : sessionId;
   useLayoutEffect(() => {
     returnFocusTargetRef.current = returnFocusTarget ?? null;
     navigationRef.current = navigation;
     onCloseRef.current = onClose;
     activeOpenRef.current = activeOpen;
     sessionIdRef.current = sessionId;
+    if (overlayKeyRef.current !== overlayKey || !activeOpen) {
+      annotatorCommittingRef.current = false;
+    }
+    overlayKeyRef.current = overlayKey;
     if (activeOpen) {
       lastSnapshotRef.current = { src, alt, labels, annotate, navigation, fallback };
     }
   });
   useEffect(() => {
-    if (!mounted) lastSnapshotRef.current = null;
+    annotatorCommittingRef.current = false;
+    setAnnotatorCommitting(false);
+  }, [activeOpen, overlayKey]);
+  useEffect(() => {
+    if (!mounted) {
+      lastSnapshotRef.current = null;
+      setAnnotatorActive(false);
+    }
   }, [mounted]);
-
-  const snapshot = activeOpen
-    ? { src, alt, labels, annotate, navigation, fallback }
-    : lastSnapshotRef.current;
-  const annotatable = snapshot?.annotate !== undefined && snapshot.src !== "";
 
   useBackDismiss(closeRef, activeOpen, onClose);
 
   useEffect(() => {
-    if (!mounted) return;
+    if (!mounted || annotatorMounted) return;
     // Keep the gesture state when a thumbnail is replaced by the original image.
     if (viewRef.current && imageRef.current)
       return bindTouchZoom(viewRef.current, imageRef.current);
-  }, [mounted, snapshot?.src]);
+  }, [annotatorMounted, mounted, snapshot?.src]);
 
   useEffect(() => {
     if (!activeOpen) return;
@@ -232,6 +272,7 @@ export function ImageLightbox({
       if (
         (event.key === "ArrowLeft" || event.key === "ArrowRight") &&
         navigationRef.current !== undefined &&
+        !annotatorCommittingRef.current &&
         !deepActiveElement(document)?.matches("[data-image-annotator-text-editor]")
       ) {
         event.preventDefault();
@@ -302,18 +343,20 @@ export function ImageLightbox({
   const portalContainer = usePortalContainer();
   if (!mounted || snapshot === null) return null;
 
-  const nav = snapshot.navigation;
+  const activeOverlayKey = overlayKey ?? sessionId;
+  const annotateLabel =
+    snapshot.labels.annotator?.annotate ?? DEFAULT_IMAGE_ANNOTATOR_LABELS.annotate!;
 
   return createPortal(
     <div
       ref={viewRef}
-      className={clsx(css.backdrop, annotatable && css.backdropAnnotatable)}
+      className={clsx(css.backdrop, annotatorMounted && css.backdropAnnotatable)}
       role="dialog"
       aria-modal="true"
       aria-label={snapshot.labels.dialog}
       data-leaving={leaving ? "true" : undefined}
       inert={leaving || undefined}
-      data-image-annotator-native={annotatable ? "" : undefined}
+      data-image-annotator-native={annotatorMounted ? "" : undefined}
     >
       <div
         className={css.mask}
@@ -338,16 +381,23 @@ export function ImageLightbox({
             draggable={false}
             onError={leaving ? undefined : onImageError}
           />
-          {snapshot.annotate !== undefined && (
+          {annotatorMounted && snapshot.annotate !== undefined && (
             <ImageAnnotatorOverlay
-              key={sessionId}
+              key={activeOverlayKey}
               imageRef={imageRef}
               dialogRef={viewRef}
               src={snapshot.src}
               fileName={snapshot.annotate.fileName ?? snapshot.alt}
               labels={snapshot.labels.annotator}
+              hasNavigation={nav !== undefined}
               onInsert={snapshot.annotate.onInsert}
               onReplace={snapshot.annotate.onReplace}
+              onCommittingChange={(next) => handleAnnotatorCommittingChange(activeOverlayKey, next)}
+              onLoadError={() => {
+                if (activeOpenRef.current && sessionIdRef.current === sessionId) {
+                  setAnnotatorActive(false);
+                }
+              }}
               onClose={() => {
                 if (activeOpenRef.current && sessionIdRef.current === sessionId) {
                   onCloseRef.current();
@@ -359,6 +409,19 @@ export function ImageLightbox({
       ) : snapshot.fallback !== undefined ? (
         <div className={css.fallback}>{snapshot.fallback}</div>
       ) : null}
+      {annotatable && !annotatorActive && (
+        <button
+          type="button"
+          className={css.annotateButton}
+          data-image-annotator-trigger=""
+          aria-label={annotateLabel}
+          title={annotateLabel}
+          onClick={leaving ? undefined : () => setAnnotatorActive(true)}
+        >
+          <IconEditOutlineRegular size={15} aria-hidden="true" />
+          <span>{annotateLabel}</span>
+        </button>
+      )}
       <button
         ref={closeRef}
         type="button"
@@ -376,7 +439,8 @@ export function ImageLightbox({
             className={clsx(css.navButton, css.navPrev)}
             aria-label={nav.previousLabel}
             title={nav.previousLabel}
-            onClick={leaving ? undefined : nav.onPrevious}
+            disabled={annotatorCommitting}
+            onClick={leaving || annotatorCommitting ? undefined : nav.onPrevious}
           >
             <IconChevronLeftOutlineRegular size={18} />
           </button>
@@ -385,7 +449,8 @@ export function ImageLightbox({
             className={clsx(css.navButton, css.navNext)}
             aria-label={nav.nextLabel}
             title={nav.nextLabel}
-            onClick={leaving ? undefined : nav.onNext}
+            disabled={annotatorCommitting}
+            onClick={leaving || annotatorCommitting ? undefined : nav.onNext}
           >
             <IconChevronRightOutlineRegular size={18} />
           </button>

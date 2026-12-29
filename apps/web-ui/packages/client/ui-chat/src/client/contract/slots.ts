@@ -13,12 +13,14 @@ import type {
   ThreadHandoffReboundWatch,
   ThreadHandoffWatchRebindFailure,
 } from "@codexhost/shared-contracts";
+import type { BrowserElementAnnotation } from "@codexhost/shared-contracts/browser-annotation";
 import type { ModelCatalog, RemoteResult } from "@deepseek-ai/dsh-api-remotes/client";
 import type {
   WorkspaceFileRange,
   WorkspaceFileText,
 } from "@deepseek-ai/dsh-api-workspace-files/types";
 import type { SessionEvent, SessionId, SessionSeq } from "@deepseek-ai/dsh-session/types";
+import type { SelectionAnnotationDraft } from "@deepseek-ai/dsh-client-ui-primitives";
 import type {
   CommandNode,
   CompactionSummaryNode,
@@ -228,16 +230,23 @@ export interface SentMessageEditReceipt {
 }
 export interface MessageRewindTarget {
   readonly seq: number;
+  readonly rangeId: string;
   readonly turnsToDrop: number;
   readonly active: boolean;
 }
 export interface MessageRewindReceipt {
   readonly status: "rewound" | "rejected" | "unconfirmed";
+  readonly reason?: "rangeChanged";
   readonly text?: string | undefined;
   readonly rpcId?: string | undefined;
   readonly interrupted?: boolean | undefined;
   readonly turnsRemoved?: number | undefined;
   readonly message?: string | undefined;
+}
+export interface MessageForkController {
+  readonly pendingSeq: number | null;
+  readonly error: { readonly seq: number; readonly message: string } | null;
+  fork(seq: number): void;
 }
 export interface MessageRewindController {
   readonly targets: ReadonlyMap<number, MessageRewindTarget>;
@@ -258,6 +267,7 @@ export interface SentMessageEditing {
     text: string;
     content: readonly unknown[];
     responseAnnotations: readonly ResponseAnnotation[];
+    browserAnnotations?: readonly BrowserElementAnnotation[];
     pending: boolean;
     blocked: boolean;
     error?: string;
@@ -267,6 +277,7 @@ export interface SentMessageEditing {
     text: string,
     content: readonly unknown[],
     responseAnnotations?: readonly ResponseAnnotation[],
+    browserAnnotations?: readonly BrowserElementAnnotation[],
   ): void;
   change(text: string): void;
   cancel(): void;
@@ -334,7 +345,7 @@ declare module "@deepseek-ai/cordis" {
       send(sessionId: string, atSeq: number, text: string): Promise<SentMessageEditReceipt>;
     };
     chatMessageRewind: {
-      rewind(sessionId: string, atSeq: number): Promise<MessageRewindReceipt>;
+      rewind(sessionId: string, atSeq: number, rangeId: string): Promise<MessageRewindReceipt>;
     };
     chatHandoff: {
       handoff(request: ChatHandoffRequest): Promise<ChatHandoffResult>;
@@ -377,6 +388,8 @@ export interface ReadOnlyChatOwnerProps {
     ((turn: number, path?: string) => Promise<readonly DiffHunk[]>) | undefined;
   /** Append one completed assistant reply to the parent session's main draft without sending. */
   readonly bringToMain?: ((text: string) => boolean) | undefined;
+  /** Attach a selected assistant passage (with optional comment) to the current Side Chat draft. */
+  readonly onQuoteSelection?: ((draft: SelectionAnnotationDraft) => boolean) | undefined;
   readonly loadImage: MessageImageLoader;
   readonly topBanner?: ReactNode;
   readonly hasOlder?: boolean;
@@ -399,6 +412,7 @@ export interface ChatNodeOwnerProps {
   openFile: (path: string, options?: OpenFileOptions) => void;
   inspectCall: ((callId: ToolCallId) => void) | undefined;
   forkAt?: ((seq: number) => Promise<void>) | undefined;
+  messageFork?: MessageForkController | undefined;
   handoffAt?: ((seq: number) => void) | undefined;
   bringToMain?: ((text: string) => boolean) | undefined;
   loadTurnDiffs?: ((turn: number, path?: string) => Promise<readonly DiffHunk[]>) | undefined;
@@ -528,7 +542,7 @@ export interface ChatViewInjected {
   loadModelCatalog?: (() => Promise<ModelCatalog>) | undefined;
   loadHandoffRoles?: (() => Promise<readonly AgentRole[]>) | undefined;
   editMessage?: ((seq: number, text: string) => Promise<SentMessageEditReceipt>) | undefined;
-  rewindMessage?: ((seq: number) => Promise<MessageRewindReceipt>) | undefined;
+  rewindMessage?: ((seq: number, rangeId: string) => Promise<MessageRewindReceipt>) | undefined;
   restoreRewoundPrompt?:
     ((input: { readonly text: string; readonly rpcId?: string }) => void) | undefined;
   loadTurnDiffs?: ((turn: number, path?: string) => Promise<readonly DiffHunk[]>) | undefined;

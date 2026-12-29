@@ -1,4 +1,6 @@
+import { isRelayV2Active } from "@deepseek-ai/dsh-client-store";
 import { canReorderWorkspaces, resolveWorkspaceDropAnchor } from "./workspace-reorder.ts";
+import { buildWorkspaceOpenDirectoryHandler } from "./workspace-open-folder.ts";
 import {
   partitionRootWorkspaceGroups,
   resolveWorkspaceSectionOwners,
@@ -39,36 +41,22 @@ import {
 } from "react";
 import clsx from "clsx";
 import {
-  Archive,
-  ArchiveRestore,
-  ArchiveX,
-  ArrowUpDown,
-  CircleDot,
-  Clock,
-  Folder,
-  FolderPlus,
-  GitBranch,
-  GripVertical,
-  History,
-  Layers,
-  ListOrdered,
-  ListTree,
-  Plus,
-  Search,
-  SlidersHorizontal,
-  SquarePen,
-} from "lucide-react";
+  Add01Icon,
+  FolderAddIcon,
+  PencilEdit02Icon,
+  Search01Icon,
+} from "@hugeicons/core-free-icons";
 import {
   Button,
-  focusWithoutRing,
   IconArchiveOutlineRegular,
   IconCloseFillRegular,
   IconQueueOutlineRegular,
-  Menu,
   Modal,
+  Skeleton,
   Toast,
   Tooltip,
   usePhoneSidebar,
+  UiIcon,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import type {
   SessionListState,
@@ -116,7 +104,6 @@ import { threadTreeOrderSource, workspaceTreeMembers } from "../thread-tree-orde
 import { ActivityFilterIcon, ActivityViewList } from "./ActivityViewList.tsx";
 import { ThreadTreeViewProvider, useThreadTreeView } from "./ThreadTreeView.tsx";
 import { ProjectRowItem, type RowDragProps, SearchResultItem, SessionNodeItem } from "./Rows.tsx";
-import { ProjectDefaultHarnessDialog } from "./ProjectDefaultHarnessDialog.tsx";
 import { indexThreadForest } from "../thread-tree.ts";
 import {
   collectGroupShownMemberIds,
@@ -125,6 +112,7 @@ import {
 } from "./group-member-tree.ts";
 import { ThreadTreeRows, GroupThreadTreeBranch } from "./ThreadTreeControls.tsx";
 import { AnimatedRows } from "./AnimatedRows.tsx";
+import { markScrollContainerScrolling } from "./sidebar-hover.ts";
 import {
   focusSidebarTabStop,
   navigateSidebar,
@@ -140,6 +128,10 @@ import { useSidebarSectionOrder } from "./use-sidebar-section-order.ts";
 import { MoveSectionForm } from "./MoveSectionForm.tsx";
 import { HostScopeTabBar } from "./HostScopeFilter.tsx";
 import {
+  useRecentCatalogWatermark,
+  useRecentTreePaginationForSessionTree,
+} from "./recent-pagination.ts";
+import {
   localReorderGapTarget,
   isInsideSectionDropExclusion,
   isManageableCustomSection,
@@ -148,10 +140,11 @@ import {
   type SectionMovePayload,
 } from "./section-dnd.ts";
 import { useFinePointer, useSectionDrag } from "./use-section-drag.ts";
-import { touchWorkspaceDropHalf } from "./use-touch-workspace-drag.ts";
+import { touchWorkspaceDropTarget } from "./use-touch-workspace-drag.ts";
 import { projectMoveTargets } from "../session-actions/project-move.ts";
 import {
   APPLY_HOST_SCOPE_WORKSPACE_SELECTION_EVENT,
+  assignedSessionIds,
   ensureWorkspaceVisibleInHostScope,
   filterSessionsByHostScope,
   filterThreadSectionsByHostScope,
@@ -171,11 +164,14 @@ import {
   type HostScopeFilterState,
 } from "./host-scope-filter.ts";
 import {
-  collectHiddenGroupMemberIds,
+  collectSidebarHiddenSets,
   filterVisibleSidebarSessions,
   GROUP_INITIAL_ROWS,
+  needsWorkspaceHistoryFill,
+  recentExpandCrossesWatermark,
   recentSidebarWindow,
   SIDEBAR_PAGE_ROWS,
+  sessionGroupCanExpand,
   sidebarWindow,
   WORKSPACE_INITIAL_ROWS,
   workspaceWindow,
@@ -189,8 +185,7 @@ import {
 } from "../stores.ts";
 import { WorkspacePickFlow } from "../WorkspacePicker.tsx";
 import css from "./WorkspaceBrowser.module.css";
-import { useThreadTreeStyleSave } from "../ThreadTreeStyleOptions.tsx";
-import treeStyleCss from "../ThreadTreeStyle.module.css";
+import { ViewOptionsMenu } from "./ViewOptionsMenu.tsx";
 
 /**
  * Column slide length (--ds-transition-duration-slow): rail-search focus waits it out —
@@ -201,6 +196,8 @@ const EXPAND_SLIDE_MS = 300;
 const SEARCH_DEBOUNCE_MS = 250;
 /** `session.search` wire bound, measured in JavaScript UTF-16 code units. */
 const SEARCH_QUERY_MAX_CODE_UNITS = 500;
+/** Staggered placeholder widths for the initial pending sidebar session list. */
+const PENDING_SKELETON_WIDTHS = ["72%", "58%", "84%", "64%", "76%"] as const;
 /** Keep controlled input and RPC payload inside the session.search wire contract. */
 function sanitizeSearchQuery(value: string): string {
   const withoutNul = value.replaceAll("\0", "");
@@ -235,183 +232,6 @@ function useNativeDragAcceptance(active: boolean): void {
       document.removeEventListener("drop", acceptDrop);
     };
   }, [active]);
-}
-
-/** Sidebar view preferences; own open state so it resets with the wide chrome. */
-function ViewOptionsMenu({
-  orderBy,
-  projectOrderBy,
-  archivedFilter,
-  onOrderPick,
-  onProjectOrderPick,
-  onArchivedFilterPick,
-  t,
-}: {
-  orderBy: SessionOrderBy;
-  projectOrderBy: ProjectOrderBy;
-  archivedFilter: ArchivedFilter;
-  onOrderPick: (mode: SessionOrderBy) => void;
-  onProjectOrderPick: (mode: ProjectOrderBy) => void;
-  onArchivedFilterPick: (filter: ArchivedFilter) => void;
-  t: WorkspaceBrowserProps["t"];
-}) {
-  const [open, setOpen] = useState(false);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const phoneSidebar = usePhoneSidebar();
-  const { collapseStyle, setCollapseStyle } = useThreadTreeView();
-  const { busy, failed, save } = useThreadTreeStyleSave(setCollapseStyle);
-  const projectOrderLabel =
-    projectOrderBy === "activity" ? t("projectOrderBy.activity") : t("projectOrderBy.default");
-  const orderLabel = orderBy === "manual" ? t("orderBy.manual") : t("orderBy.updated");
-  const archivedLabel = {
-    default: t("viewOptions.hideArchived"),
-    show: t("viewOptions.showArchived"),
-    only: t("viewOptions.onlyArchived"),
-  }[archivedFilter];
-  const treeStyleLabel =
-    collapseStyle === "ring" ? t("threadTree.style.ring") : t("threadTree.style.summary");
-  return (
-    <Menu
-      phoneSidebarTitle={t("viewOptions.label")}
-      open={open}
-      onClose={() => {
-        setOpen(false);
-      }}
-      items={[
-        {
-          id: "project-order-by",
-          label: t("projectOrderBy.label"),
-          value: projectOrderLabel,
-          icon: <Folder size={14} strokeWidth={1.7} aria-hidden="true" />,
-          submenu: [
-            {
-              id: "project-default",
-              label: t("projectOrderBy.default"),
-              icon: <GripVertical size={14} strokeWidth={1.7} aria-hidden="true" />,
-            },
-            {
-              id: "project-activity",
-              label: t("projectOrderBy.activity"),
-              icon: <Clock size={14} strokeWidth={1.7} aria-hidden="true" />,
-            },
-          ],
-        },
-        {
-          id: "order-by",
-          label: t("orderBy.label"),
-          value: orderLabel,
-          icon: <ArrowUpDown size={14} strokeWidth={1.7} aria-hidden="true" />,
-          submenu: [
-            {
-              id: "manual",
-              label: t("orderBy.manual"),
-              icon: <ListOrdered size={14} strokeWidth={1.7} aria-hidden="true" />,
-            },
-            {
-              id: "updated",
-              label: t("orderBy.updated"),
-              icon: <History size={14} strokeWidth={1.7} aria-hidden="true" />,
-            },
-          ],
-        },
-        {
-          id: "filter-by",
-          label: t("filterBy.label"),
-          value: archivedLabel,
-          icon: <Archive size={14} strokeWidth={1.7} aria-hidden="true" />,
-          submenu: [
-            {
-              id: "hide-archived",
-              label: t("viewOptions.hideArchived"),
-              icon: <ArchiveX size={14} strokeWidth={1.7} aria-hidden="true" />,
-            },
-            {
-              id: "show-archived",
-              label: t("viewOptions.showArchived"),
-              icon: <Layers size={14} strokeWidth={1.7} aria-hidden="true" />,
-            },
-            {
-              id: "only-archived",
-              label: t("viewOptions.onlyArchived"),
-              icon: <ArchiveRestore size={14} strokeWidth={1.7} aria-hidden="true" />,
-            },
-          ],
-        },
-        {
-          id: "thread-tree-style",
-          label: t("threadTree.style.title"),
-          value: treeStyleLabel,
-          icon: <GitBranch size={14} strokeWidth={1.7} aria-hidden="true" />,
-          submenu: [
-            {
-              id: "summary",
-              label: t("threadTree.style.summary"),
-              icon: <ListTree size={14} strokeWidth={1.7} aria-hidden="true" />,
-              disabled: busy,
-            },
-            {
-              id: "ring",
-              label: t("threadTree.style.ring"),
-              icon: <CircleDot size={14} strokeWidth={1.7} aria-hidden="true" />,
-              disabled: busy,
-            },
-          ],
-        },
-      ]}
-      selectedIds={[
-        `project-${projectOrderBy}`,
-        orderBy,
-        { default: "hide-archived", show: "show-archived", only: "only-archived" }[archivedFilter],
-        collapseStyle,
-      ]}
-      onSelect={(id) => {
-        if (id === "summary" || id === "ring") {
-          void save(id).then((saved) => {
-            if (saved) {
-              setOpen(false);
-              if (triggerRef.current) focusWithoutRing(triggerRef.current);
-            }
-          });
-          return;
-        }
-        if (id === "manual" || id === "updated") onOrderPick(id);
-        else if (id === "project-default") onProjectOrderPick("default");
-        else if (id === "project-activity") onProjectOrderPick("activity");
-        else if (id === "hide-archived") onArchivedFilterPick("default");
-        else if (id === "show-archived") onArchivedFilterPick("show");
-        else if (id === "only-archived") onArchivedFilterPick("only");
-        setOpen(false);
-      }}
-      align="end"
-      dense
-      listClassName={css.viewOptionsMenu}
-      // Portal: the section header clips overflow, so an in-place list would
-      // be cut off at the header's bounds.
-      portal
-      anchor={
-        <Tooltip label={t("viewOptions.label")} side="bottom" delayMs={500}>
-          <button
-            type="button"
-            ref={triggerRef}
-            className={clsx(css.iconButton, css.wide)}
-            aria-label={t("viewOptions.label")}
-            data-phone-sidebar-return={phoneSidebar !== null || undefined}
-            onClick={() => {
-              setOpen((v) => !v);
-            }}
-          >
-            <SlidersHorizontal size={14} strokeWidth={1.7} aria-hidden="true" />
-          </button>
-        </Tooltip>
-      }
-    >
-      {failed && (
-        <div className={treeStyleCss.error} role="alert">
-          {t("threadTree.style.error")}
-        </div>
-      )}
-    </Menu>
-  );
 }
 
 /** In-flight root-row drag: source identity plus the current insert marker. */
@@ -618,25 +438,6 @@ function workspaceGroupHalf(e: {
   return e.clientY < rect.top + rect.height / 2 ? "before" : "after";
 }
 
-/** Resolve the Workspace row under a touch drag pointer, including its session area. */
-function touchWorkspaceDropTarget(input: {
-  readonly tree: HTMLElement | null;
-  readonly clientX: number;
-  readonly clientY: number;
-}): { id: WorkspaceId; half: "before" | "after" } | null {
-  const tree = input.tree;
-  const hit = document.elementFromPoint(input.clientX, input.clientY);
-  const group = hit instanceof Element ? hit.closest<HTMLElement>("[data-sidebar-group]") : null;
-  if (tree === null || group === null || !tree.contains(group)) return null;
-  const id = group.dataset.sidebarGroup as WorkspaceId | undefined;
-  const row = group.querySelector<HTMLElement>("[data-workspace-drag-row]");
-  if (id === undefined || row === null) return null;
-  return {
-    id,
-    half: touchWorkspaceDropHalf(row.getBoundingClientRect(), input.clientY),
-  };
-}
-
 type ScrollBinding = Required<Pick<ComponentProps<typeof AnimatedRows>, "scrollRef" | "onScroll">>;
 
 type SessionTreeProps = Pick<
@@ -645,6 +446,8 @@ type SessionTreeProps = Pick<
   | "useMovingSectionSessions"
   | "startSession"
   | "copyWorkingDirectory"
+  | "copyProjectLink"
+  | "openWorkspaceDirectory"
   | "open"
   | "insertWorkspaceBefore"
   | "moveWorkspaceToSection"
@@ -666,6 +469,8 @@ type SessionTreeProps = Pick<
     | "sidebar.session.row.hover"
   > &
   ScrollBinding & {
+    /** Whether the current page connects directly to the local Host. */
+    canOpenLocalFolder?: boolean;
     /** Active Group Chat rooms projected into Pinned, Group Chats, and Recent. */
     groupRooms: readonly SidebarGroupRoomItem[];
     /** Open a Group Chat member Thread (preserving source-group return context). */
@@ -677,6 +482,8 @@ type SessionTreeProps = Pick<
     shortcuts: readonly ShortcutCatalogEntry[];
     /** Always-mounted Session list snapshot. */
     list: SessionListState;
+    /** Unfiltered catalog snapshot used to track pagination through host-scope filtering. */
+    catalogList: SessionListState;
     /** Host account home for POSIX hover-path abbreviation. */
     home?: string | undefined;
     /** Workspaces in Host group order with browser-projected Session order (may be host-scoped). */
@@ -689,9 +496,11 @@ type SessionTreeProps = Pick<
     linkedRoots: ReadonlyMap<string, ReadonlySet<SessionId>>;
     /** Browser-projected order for Sessions outside every Workspace. */
     ungroupedSessionIds: readonly SessionId[];
+    excludedFromRecents: ReadonlySet<SessionId> | undefined;
     /** Whether the current Workspace stream has a complete Host baseline. */
     workspaceReady: boolean;
     canStartProjectless: boolean;
+    projectAccess: "owner" | "guest" | undefined;
     /** Grouping, ordering, and filter changes replace the view without row motion. */
     animationResetKey: string;
     sessionLimits: Readonly<Record<string, number>>;
@@ -738,9 +547,8 @@ type SessionTreeProps = Pick<
     onSectionAddProject?: (sectionId: string) => void;
     /** Switch the archived filter back to the default hide-archived view. */
     onLeaveArchivedOnly: () => void;
-    /** Open the browser-owned rename dialog for a real Workspace group. */
-    onRenameRequest: (workspaceId: WorkspaceId, currentTitle: string) => void;
-    onDefaultHarnessRequest: (
+    /** Open the unified Workspace Settings dialog for a real local Workspace group. */
+    onSettingsRequest: (
       workspaceId: WorkspaceId,
       title: string,
       returnFocusTo: HTMLElement | null,
@@ -813,12 +621,17 @@ function statusesWithoutPendingUnread(
 /** The wide-only scrolling session tree. */
 function SessionTree({
   list,
+  catalogList,
   groupRooms,
   showGroupsSection = true,
   scopedRemoteHostIds,
   useSessionStatus,
   startSession,
   copyWorkingDirectory,
+  copyProjectLink,
+  projectAccess,
+  openWorkspaceDirectory,
+  canOpenLocalFolder = false,
   open,
   onOpenMemberThread,
   workspaces,
@@ -826,6 +639,7 @@ function SessionTree({
   projectWorkspaces,
   linkedRoots,
   ungroupedSessionIds,
+  excludedFromRecents,
   rowState,
   nativeSections,
   nativeThreadIds,
@@ -850,8 +664,7 @@ function SessionTree({
   allWorkspacesShown,
   setAllWorkspacesShown,
   usePanelInfo,
-  onRenameRequest,
-  onDefaultHarnessRequest,
+  onSettingsRequest,
   onDeleteRequest,
   onSessionRenameRequest,
   renderSlot,
@@ -936,12 +749,9 @@ function SessionTree({
     const entry = row ?? tree?.querySelector<HTMLElement>('[data-row-key][tabindex="0"]');
     entry?.focus();
   }, [pinnedWorkspaceIds]);
-  const hiddenGroupMemberIds = useMemo(
-    () =>
-      rowState.archivedFilter === "only"
-        ? EMPTY_HIDDEN_MEMBER_IDS
-        : collectHiddenGroupMemberIds(groupRooms),
-    [groupRooms, rowState.archivedFilter],
+  const { all: hiddenSidebarSessionIds, metadata: hiddenMetadataSessionIds } = useMemo(
+    () => collectSidebarHiddenSets(groupRooms, list.byId, rowState.archivedFilter === "only"),
+    [groupRooms, list.byId, rowState.archivedFilter],
   );
   const forestCacheRef = useRef(new Map<SessionId, SessionNode>());
   const rawForest = useMemo(
@@ -956,15 +766,15 @@ function SessionTree({
   );
   const visibleForestRoots = useMemo(
     () =>
-      hiddenGroupMemberIds.size === 0
+      hiddenSidebarSessionIds.size === 0
         ? forestRoots
         : new Map(
-            filterVisibleSidebarSessions(rawForest, hiddenGroupMemberIds).map((node) => [
+            filterVisibleSidebarSessions(rawForest, hiddenSidebarSessionIds).map((node) => [
               node.id,
               node,
             ]),
           ),
-    [forestRoots, rawForest, hiddenGroupMemberIds],
+    [forestRoots, rawForest, hiddenSidebarSessionIds],
   );
   const nativeLayout = useMemo(
     () =>
@@ -1138,14 +948,15 @@ function SessionTree({
       {
         expandedGroups,
         excludePinned: true,
-        hiddenSessionIds: hiddenGroupMemberIds,
+        hiddenSessionIds: hiddenSidebarSessionIds,
+        excludedFromRecents,
       },
       forestRoots,
     );
     if (
       (canStartProjectless ||
         (rowState.archivedFilter !== "only" && groupRooms.length > 0) ||
-        (list.hasMore && result.length === 0)) &&
+        (list.hasMore && (result.length === 0 || excludedFromRecents !== undefined))) &&
       !result.some((group) => group.key === UNGROUPED_KEY)
     )
       result.push({
@@ -1167,7 +978,8 @@ function SessionTree({
     rowState,
     statuses,
     expandedGroups,
-    hiddenGroupMemberIds,
+    excludedFromRecents,
+    hiddenSidebarSessionIds,
     canStartProjectless,
     groupRooms.length,
     forestRoots,
@@ -1389,6 +1201,30 @@ function SessionTree({
     () => new Set(rowState.archivedSessionIds),
     [rowState.archivedSessionIds],
   );
+  const recentCatalogWatermark = useRecentCatalogWatermark({
+    list,
+    archivedSessionSet,
+    archivedFilter: rowState.archivedFilter,
+    pinnedSessionIds: rowState.pinnedSessionIds,
+    sectionedSessionIds: rowState.sectionedSessionIds,
+  });
+  const {
+    recentGroup,
+    canContinue: canContinueRecent,
+    continueRecent,
+  } = useRecentTreePaginationForSessionTree(
+    list,
+    catalogList,
+    groups,
+    sessionLimits,
+    recentGroupRooms,
+    current,
+    revealSessionId,
+    hiddenMetadataSessionIds,
+    rowState.archivedFilter === "only",
+    recentCatalogWatermark,
+    loadMoreSessions,
+  );
   const workspaceById = useMemo(
     () => new Map(allWorkspaces.map((item) => [item.workspaceId, item])),
     [allWorkspaces],
@@ -1463,11 +1299,11 @@ function SessionTree({
             sessionLimits[group.key] ?? GROUP_INITIAL_ROWS,
             current,
             revealSessionId,
+            hiddenMetadataSessionIds,
           )
         : null;
     const visible = recentWindow === null ? sessionWindow(group) : null;
     const hiddenCount = recentWindow?.hiddenCount ?? visible?.hiddenCount ?? 0;
-    const ordinaryCount = recentWindow?.ordinaryCount ?? visible?.ordinaryCount ?? 0;
     keys.push(`workspace:${group.key}`);
     const foldedActivity = group.expanded ? undefined : group.activity;
     const hasSessions = visible !== null && visible.rows.length > 0;
@@ -1531,8 +1367,10 @@ function SessionTree({
         (list.canSearchWorkspaceHistory ? "search" : "done"))
       : undefined;
     const hasMore = history === undefined ? !group.remote && list.hasMore : history !== "done";
-    const canExpand = group.expanded && (hiddenCount > 0 || hasMore);
-    if (canExpand) keys.push(`overflow:${group.key}`);
+    const canExpand = group.expanded && sessionGroupCanExpand(hiddenCount, hasMore, isRecentGroup);
+    const canContinue = isRecentGroup && group.key === recentGroup?.key && canContinueRecent;
+    const showExpansion = canExpand || canContinue;
+    if (showExpansion) keys.push(`overflow:${group.key}`);
     const workspaceMarker =
       workspaceId !== undefined && workspaceDrag?.over?.id === workspaceId
         ? (workspaceDrag?.over?.half ?? null)
@@ -1734,7 +1572,7 @@ function SessionTree({
               canStartProjectless
                 ? {
                     label: t("actions.newSession"),
-                    icon: <SquarePen size={14} strokeWidth={1.7} aria-hidden="true" />,
+                    icon: <UiIcon icon={PencilEdit02Icon} size={14} />,
                     onActivate: () => {
                       setGroupExpanded(group.key, true);
                       phoneSidebar?.close();
@@ -1747,6 +1585,11 @@ function SessionTree({
         ) : (
           <ProjectRowItem
             copyWorkingDirectory={copyWorkingDirectory}
+            openWorkingDirectory={buildWorkspaceOpenDirectoryHandler(
+              group,
+              canOpenLocalFolder,
+              openWorkspaceDirectory,
+            )}
             newShortcut={shortcuts.find((row) => row.id === "session.new")}
             group={group}
             currentLocation={group.key === currentGroup}
@@ -1765,7 +1608,7 @@ function SessionTree({
                 startSession(group.workspaceId);
               }
             }}
-            drag={workspaceDragProps}
+            drag={projectAccess === "guest" ? undefined : workspaceDragProps}
             pin={
               setWorkspacePinned
                 ? {
@@ -1781,14 +1624,16 @@ function SessionTree({
                 : undefined
             }
             actions={
-              localWorkspace
+              localWorkspace && projectAccess !== "guest"
                 ? {
+                    ...(projectAccess === "owner"
+                      ? { copyProjectLink: () => copyProjectLink(workspaceId) }
+                      : {}),
                     ...(canMoveToSection
                       ? { moveToSection: () => setSectionMoveId(workspaceId) }
                       : {}),
-                    rename: () => onRenameRequest(workspaceId, group.label),
-                    defaultHarness: (returnFocusTo) =>
-                      onDefaultHarnessRequest(workspaceId, group.label, returnFocusTo),
+                    settings: (returnFocusTo) =>
+                      onSettingsRequest(workspaceId, group.label, returnFocusTo),
                     delete: () => onDeleteRequest(workspaceId, group.label),
                   }
                 : undefined
@@ -1797,7 +1642,7 @@ function SessionTree({
         )}
         {(hasSessions ||
           (recentWindow !== null && recentWindow.entries.length > 0) ||
-          canExpand) && (
+          showExpansion) && (
           <div
             role="group"
             className={css.groupSessions}
@@ -1896,7 +1741,7 @@ function SessionTree({
                 {renderSessionNode}
               </ThreadTreeRows>
             )}
-            {canExpand && (
+            {showExpansion && (
               <SessionListExpansion
                 rowKey={`overflow:${group.key}`}
                 hiddenCount={hiddenCount}
@@ -1911,13 +1756,31 @@ function SessionTree({
                   workspaceReady &&
                   list.phase === "ready" &&
                   list.workspaceHistory?.[workspaceId] === undefined &&
-                  ordinaryCount < GROUP_INITIAL_ROWS
+                  needsWorkspaceHistoryFill(group.sessions)
                 }
                 expand={() => {
+                  if (canContinue) continueRecent();
+                  const nextLimit =
+                    (sessionLimits[group.key] ?? GROUP_INITIAL_ROWS) + SIDEBAR_PAGE_ROWS;
                   setSessionLimits((limits) => ({
                     ...limits,
                     [group.key]: (limits[group.key] ?? GROUP_INITIAL_ROWS) + SIDEBAR_PAGE_ROWS,
                   }));
+                  if (
+                    isRecentGroup &&
+                    hiddenCount > 0 &&
+                    hasMore &&
+                    !list.loading &&
+                    recentExpandCrossesWatermark(
+                      group.sessions,
+                      rowState.archivedFilter === "only" ? [] : recentGroupRooms,
+                      nextLimit,
+                      recentCatalogWatermark,
+                      hiddenMetadataSessionIds,
+                    )
+                  ) {
+                    loadMoreSessions();
+                  }
                 }}
                 loadMoreSessions={loadMoreSessions}
                 t={t}
@@ -2099,7 +1962,7 @@ function SessionTree({
             onAddWorkspace !== undefined
               ? {
                   label: t("workspace.add"),
-                  icon: <Plus size={14} strokeWidth={1.7} aria-hidden="true" />,
+                  icon: <UiIcon icon={Add01Icon} size={14} />,
                   onActivate: onAddWorkspace,
                   shortcutKeys: addWorkspaceShortcut?.keys,
                   ariaKeyShortcuts: addWorkspaceShortcut?.aria,
@@ -2604,15 +2467,16 @@ function WorkspaceBrowserContent({
   useWorkspaces,
   useStore,
   actions,
+  copyProjectLink,
   startSession,
   copyWorkingDirectory,
+  openWorkspaceDirectory,
   open,
   openGroupMemberThread,
   markCompletionsRead,
   markGroupRoomsRead,
   requestSessionRename,
   notifyArchivedNotOpenable,
-  renameWorkspace,
   deleteWorkspace,
   insertWorkspaceBefore,
   moveWorkspaceToSection,
@@ -2646,6 +2510,9 @@ function WorkspaceBrowserContent({
   t,
 }: WorkspaceBrowserProps) {
   const home = useHostInfo((info) => info.home);
+  const isLoopbackHost = useHostInfo((info) => info.isLoopback);
+  const canOpenLocalFolder =
+    openWorkspaceDirectory !== undefined && isLoopbackHost && !isRelayV2Active();
   const phoneSidebar = usePhoneSidebar();
   const shortcuts = useShortcuts((rows) => rows);
   const globalSearchShortcut = shortcuts.find((row) => row.id === "commandPalette.open");
@@ -2663,6 +2530,8 @@ function WorkspaceBrowserContent({
   const finePointer = useFinePointer();
   // Ordering remains live while the rail or search replaces the list body.
   const list = useSessions((state) => state);
+  const projectAccess = useWorkspaces((state) => state.projectAccess);
+  const guest = projectAccess === "guest";
   const storedWorkspaces = useWorkspaces((state) => state.items);
   const canStartProjectless = useWorkspaces((state) => state.canStartProjectless === true);
   // The resolved names, not `t`, are the memo dependencies: the bound seat keeps
@@ -2696,10 +2565,15 @@ function WorkspaceBrowserContent({
   const manageThreadSection = canManageThreadSections ? requestManageThreadSection : undefined;
   // Live occupancy of this surface's directory-flow hole (the same source the
   // flow reads): a composition without a picking affordance can add nothing.
-  const directoryFlowAvailable = useDirectoryFlow((occupied) => occupied);
+  const directoryFlowAvailable = useDirectoryFlow((occupied) => occupied) && !guest;
   const orderBy = useStore((s) => (s.orderBy === "manual" ? "manual" : "updated"));
   const projectOrderBy = useStore((s): ProjectOrderBy =>
     s.projectOrderBy === "activity" ? "activity" : "default",
+  );
+  const unassignedRecentsOnly = useStore((s) => s.unassignedRecentsOnly === true);
+  const excludedFromRecents = useMemo(
+    () => (unassignedRecentsOnly ? assignedSessionIds(storedWorkspaces) : undefined),
+    [unassignedRecentsOnly, storedWorkspaces],
   );
   const archivedFilter = useStore((s) => s.archivedFilter ?? "default");
   const groupExpansion = useStore((s) => s.groupExpansion ?? EMPTY_GROUP_EXPANSION);
@@ -3019,7 +2893,7 @@ function WorkspaceBrowserContent({
   if (pendingPresetHostKeysRef.current === null) {
     const initialPending = new Set<string>();
     for (const hostKey of Object.keys(hostScopeFilter.perHost)) {
-      if (hostKey !== "local" && hostKey !== hostScopeFilter.selectedHost) {
+      if (hostKey !== "local") {
         initialPending.add(hostKey);
       }
     }
@@ -3246,12 +3120,14 @@ function WorkspaceBrowserContent({
   );
   const paginationInScope = useMemo(
     () =>
-      localPaginationInScope ||
+      (!unassignedRecentsOnly && localPaginationInScope) ||
       hostScopeHasMoreSessions(effectiveHostScopeFilter, workspaces, rawScopedWorkspaces, list, {
         archivedSessionIds: archivedSessionSet,
         archivedFilter,
+        unassignedOnly: unassignedRecentsOnly,
       }),
     [
+      unassignedRecentsOnly,
       localPaginationInScope,
       effectiveHostScopeFilter,
       workspaces,
@@ -3339,11 +3215,7 @@ function WorkspaceBrowserContent({
   }, []);
 
   const onScroll: UIEventHandler<HTMLDivElement> = ({ currentTarget: node }) => {
-    node.dataset.scrolling = "true";
-    window.clearTimeout(scrollTimer.current);
-    scrollTimer.current = window.setTimeout(() => {
-      delete node.dataset.scrolling;
-    }, 900);
+    scrollTimer.current = markScrollContainerScrolling(node, scrollTimer.current);
     const state = scrollState.current;
     if (!wide || state?.key !== scrollKey || state.node !== node) return;
     const top = node.scrollTop;
@@ -3449,7 +3321,6 @@ function WorkspaceBrowserContent({
     phoneSidebar,
     shortcutState.addRequested,
   ]);
-  const composingRef = useRef(false);
 
   const openSearchResult = (sessionId: SessionId, options?: SessionOpenOptions): void => {
     if (archivedSessionIds.includes(sessionId)) {
@@ -3609,61 +3480,22 @@ function WorkspaceBrowserContent({
     };
   }, [normalizedQuery, searchSessions]);
 
-  // Rename dialog (browser-owned so it outlives row unmounts during collapse).
-  // The stored title decides whether confirming is a real rename; the draft is
-  // seeded with the label on screen. They differ for a Workspace still
-  // carrying its automatic title, so confirming the prefill pins that name.
-  const [renameTarget, setRenameTarget] = useState<{
-    workspaceId: WorkspaceId;
-    storedTitle: string;
-  } | null>(null);
-  const [renameDraft, setRenameDraft] = useState("");
-  const [defaultHarnessTarget, setDefaultHarnessTarget] = useState<{
-    workspaceId: WorkspaceId;
-    title: string;
-  } | null>(null);
-  const defaultHarnessReturnFocusRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
-    if (defaultHarnessTarget !== null) return;
-    const returnFocusTo = defaultHarnessReturnFocusRef.current;
-    defaultHarnessReturnFocusRef.current = null;
-    if (returnFocusTo?.isConnected) returnFocusTo.focus();
-  }, [defaultHarnessTarget]);
-  const [renaming, setRenaming] = useState(false);
-  const [renameError, setRenameError] = useState<string | null>(null);
-  const renameTrimmed = renameDraft.trim();
-  // Self is excluded by identity, not by title: the draft is seeded with the
-  // localized label, which for an automatically titled Workspace equals its
-  // own displayed title without being a conflict with itself.
-  const renameDuplicate =
-    renameTarget !== null &&
-    renameTrimmed !== "" &&
-    workspaces.some((w) => w.workspaceId !== renameTarget.workspaceId && w.title === renameTrimmed);
-  const renameBlocked =
-    renaming ||
-    renameTrimmed === "" ||
-    renameTarget === null ||
-    renameTrimmed === renameTarget.storedTitle ||
-    renameDuplicate;
-  const closeRename = () => {
-    if (renaming) return;
-    setRenameTarget(null);
-    setRenameError(null);
-  };
-  const confirmRename = () => {
-    if (renameBlocked) return;
-    setRenaming(true);
-    setRenameError(null);
-    renameWorkspace(renameTarget.workspaceId, renameTrimmed)
-      .then(() => {
-        setRenaming(false);
-        setRenameTarget(null);
-      })
-      .catch((reason: unknown) => {
-        setRenaming(false);
-        setRenameError(reason instanceof Error ? reason.message : String(reason));
+    const onRequestDelete = (event: Event): void => {
+      const detail = (event as CustomEvent<{ workspaceId?: string; title?: string } | undefined>)
+        .detail;
+      if (!detail?.workspaceId) return;
+      setDeleteTarget({
+        workspaceId: detail.workspaceId as WorkspaceId,
+        title: detail.title ?? "",
       });
-  };
+      setDeleteError(null);
+    };
+    window.addEventListener("codexhost:request-delete-workspace", onRequestDelete);
+    return () => {
+      window.removeEventListener("codexhost:request-delete-workspace", onRequestDelete);
+    };
+  }, []);
 
   // The search results' restore button; the row actions own the rest of the
   // Session verbs as slot entries.
@@ -3806,7 +3638,7 @@ function WorkspaceBrowserContent({
                     requestSearch();
                   }}
                 >
-                  <Search size={14} strokeWidth={1.7} aria-hidden="true" />
+                  <UiIcon icon={Search01Icon} size={14} />
                 </button>
               </Tooltip>
               <input
@@ -3874,7 +3706,7 @@ function WorkspaceBrowserContent({
                 aria-label={t("section.create.title")}
                 onClick={() => manageThreadSection({ mode: "create" })}
               >
-                <Plus size={14} strokeWidth={1.75} aria-hidden="true" />
+                <UiIcon icon={Add01Icon} size={14} />
               </button>
             </Tooltip>
           )}
@@ -3883,6 +3715,8 @@ function WorkspaceBrowserContent({
               orderBy={orderBy}
               projectOrderBy={projectOrderBy}
               archivedFilter={archivedFilter}
+              unassignedRecentsOnly={unassignedRecentsOnly}
+              onUnassignedRecentsOnlyPick={actions.setUnassignedRecentsOnly}
               onProjectOrderPick={actions.setProjectOrderBy}
               onOrderPick={(mode) => {
                 actions.setOrderBy(mode, activeSessionOrders, orderSource);
@@ -3909,7 +3743,7 @@ function WorkspaceBrowserContent({
                 aria-keyshortcuts={addShortcut?.aria}
                 onClick={openCreateWorkspace}
               >
-                <FolderPlus size={wide ? 14 : 17} strokeWidth={1.7} aria-hidden="true" />
+                <UiIcon icon={FolderAddIcon} size={wide ? 14 : 17} />
               </button>
             </Tooltip>
           )}
@@ -3963,7 +3797,7 @@ function WorkspaceBrowserContent({
                 requestSearch();
               }}
             >
-              <Search size={17} strokeWidth={1.7} aria-hidden="true" />
+              <UiIcon icon={Search01Icon} size={17} />
             </button>
           </Tooltip>
         </div>
@@ -3982,8 +3816,18 @@ function WorkspaceBrowserContent({
           itself is wide-only. */}
       <div className={css.listArea}>
         {wide && list.phase === "pending" && (
-          <div className={css.empty} role="status">
-            {t("sessions.loading")}
+          <div
+            className={css.pendingSkeleton}
+            role="status"
+            aria-busy="true"
+            aria-label={t("sessions.loading")}
+          >
+            <span className={css.srOnly}>{t("sessions.loading")}</span>
+            {PENDING_SKELETON_WIDTHS.map((barWidth, index) => (
+              <span key={index} className={css.pendingSkeletonRow} aria-hidden="true">
+                <Skeleton width={barWidth} height={11} radius="var(--dsw-radius-xs)" />
+              </span>
+            ))}
           </div>
         )}
         {wide &&
@@ -4038,8 +3882,9 @@ function WorkspaceBrowserContent({
               loadMoreSessions={loadMoreSessions}
               usePanelInfo={usePanelInfo}
               list={scopedList}
+              catalogList={list}
               groupRooms={scopedGroupRooms}
-              showGroupsSection={showGroupsSection}
+              showGroupsSection={!guest && showGroupsSection}
               scopedRemoteHostIds={scopedRemoteHostIds}
               shortcuts={shortcuts}
               useSessionStatus={useSessionStatus}
@@ -4049,12 +3894,13 @@ function WorkspaceBrowserContent({
               allWorkspaces={orderedWorkspaces}
               linkedRoots={linkedRoots}
               ungroupedSessionIds={orderedUngroupedSessionIds}
+              excludedFromRecents={excludedFromRecents}
               canStartProjectless={scopedCanStartProjectless}
               workspaceReady={workspaceReady}
               projectOrderBy={projectOrderBy}
               orderBy={orderBy}
               recencySummaries={threadOrder.summaries}
-              animationResetKey={animationResetKey}
+              animationResetKey={`${animationResetKey}/${unassignedRecentsOnly}`}
               groupExpansion={groupExpansion}
               setGroupExpanded={actions.setGroupExpanded}
               sectionExpansion={sectionExpansion}
@@ -4064,7 +3910,9 @@ function WorkspaceBrowserContent({
               setSectionExpanded={actions.setSectionExpanded}
               setSessionOrder={saveSessionOrder}
               pinnedWorkspaceIds={pinnedWorkspaceIds}
-              setWorkspacePinned={setWorkspacePinned}
+              setWorkspacePinned={guest ? undefined : setWorkspacePinned}
+              projectAccess={projectAccess}
+              copyProjectLink={copyProjectLink}
               rowState={rowState}
               nativeSections={scopedNativeSections}
               nativeThreadIds={nativeThreadIds}
@@ -4080,6 +3928,8 @@ function WorkspaceBrowserContent({
               onLeaveArchivedOnly={leaveArchivedOnly}
               startSession={guardedStartSession}
               copyWorkingDirectory={copyWorkingDirectory}
+              openWorkspaceDirectory={openWorkspaceDirectory}
+              canOpenLocalFolder={canOpenLocalFolder && !guest}
               open={guardedOpen}
               onOpenMemberThread={guardedOpenMemberThread}
               pendingSelectedId={pendingSelectedId}
@@ -4098,23 +3948,30 @@ function WorkspaceBrowserContent({
               addWorkspaceButtonRef={wsPlusRef}
               home={home}
               t={t}
-              onRenameRequest={(workspaceId, displayTitle) => {
-                setRenameTarget({
-                  workspaceId,
-                  storedTitle:
-                    storedWorkspaces.find((w) => w.workspaceId === workspaceId)?.title ??
-                    displayTitle,
+              onSettingsRequest={(workspaceId, displayTitle, returnFocusTo) => {
+                const matched = storedWorkspaces.find((w) => w.workspaceId === workspaceId);
+                const rootPaths =
+                  matched?.rootPaths && matched.rootPaths.length > 0
+                    ? matched.rootPaths
+                    : matched?.path
+                      ? [matched.path]
+                      : [];
+                const event = new CustomEvent("codexhost:open-workspace-settings", {
+                  cancelable: true,
+                  detail: {
+                    workspaceId,
+                    returnFocusTo,
+                    title: matched?.title ?? displayTitle,
+                    rootPaths,
+                  },
                 });
-                setRenameDraft(displayTitle);
-                setRenameError(null);
+                if (!window.dispatchEvent(event)) {
+                  phoneSidebar?.close();
+                }
               }}
               onDeleteRequest={(workspaceId, title) => {
                 setDeleteTarget({ workspaceId, title });
                 setDeleteError(null);
-              }}
-              onDefaultHarnessRequest={(workspaceId, title, returnFocusTo) => {
-                defaultHarnessReturnFocusRef.current = returnFocusTo;
-                setDefaultHarnessTarget({ workspaceId, title });
               }}
             />
           ))}
@@ -4128,69 +3985,6 @@ function WorkspaceBrowserContent({
           t={t}
         />
       )}
-
-      {defaultHarnessTarget && (
-        <ProjectDefaultHarnessDialog
-          key={defaultHarnessTarget.workspaceId}
-          {...defaultHarnessTarget}
-          t={t}
-          onClose={() => setDefaultHarnessTarget(null)}
-        />
-      )}
-
-      <Modal
-        open={renameTarget !== null}
-        onClose={closeRename}
-        closeLabel={t("close")}
-        title={t("rename.workspace.title")}
-        footer={
-          <>
-            <Button variant="outline" disabled={renaming} onClick={closeRename}>
-              {t("cancel")}
-            </Button>
-            <Button variant="primary" disabled={renameBlocked} onClick={confirmRename}>
-              {t("rename")}
-            </Button>
-          </>
-        }
-      >
-        <input
-          className={css.renameInput}
-          value={renameDraft}
-          aria-label={t("field.workspaceName")}
-          data-modal-autofocus
-          disabled={renaming}
-          onFocus={(e) => {
-            e.target.select();
-          }}
-          onChange={(e) => {
-            setRenameDraft(e.target.value);
-            setRenameError(null);
-          }}
-          onCompositionStart={() => {
-            composingRef.current = true;
-          }}
-          onCompositionEnd={() => {
-            composingRef.current = false;
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !composingRef.current) {
-              e.preventDefault();
-              confirmRename();
-            }
-          }}
-        />
-        {renameDuplicate && (
-          <div className={css.renameError} role="alert">
-            {t("conflict.named", { name: renameTrimmed })}
-          </div>
-        )}
-        {renameError !== null && (
-          <div className={css.renameError} role="alert">
-            {renameError}
-          </div>
-        )}
-      </Modal>
 
       <Modal
         open={deleteTarget !== null}
@@ -4214,7 +4008,7 @@ function WorkspaceBrowserContent({
               {t("cancel")}
             </Button>
             <Button
-              variant="outline"
+              variant="primary"
               className={css.deleteAction}
               disabled={deleting}
               onClick={confirmDelete}

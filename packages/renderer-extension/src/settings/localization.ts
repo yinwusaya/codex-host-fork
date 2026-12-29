@@ -29,6 +29,11 @@ import {
   harnessVersionChinese,
   type HarnessVersionMessages,
 } from "./harness-version-messages.js";
+import {
+  storageWorktreesEnglish,
+  storageWorktreesChinese,
+  type StorageWorktreesMessages,
+} from "./storage-worktrees-messages.js";
 
 export interface AboutContributorsMessages extends ContributorsPoolCopy {
   readonly rosterTitle: string;
@@ -312,6 +317,7 @@ export interface RendererSettingsMessages {
   readonly idleReleasePending: string;
   readonly idleReleaseUnavailable: string;
   readonly idleReleaseFailed: string;
+  readonly storageWorktrees: StorageWorktreesMessages;
   readonly reasoningSoftWrapTitle: string;
   readonly reasoningSoftWrapDescription: string;
   readonly showGroupChatsInSidebarTitle: string;
@@ -418,6 +424,15 @@ export interface RendererSettingsMessages {
   readonly connectionStatus: string;
   readonly connectionHostsScrollLeft: string;
   readonly connectionHostsScrollRight: string;
+  readonly dshLaunchPathLabel: string;
+  readonly dshLaunchPathPlaceholder: string;
+  readonly dshLaunchPathHelp: string;
+  readonly dshLaunchPathReset: string;
+  readonly dshAdvancedSettings: string;
+  readonly dshCustomPath: string;
+  readonly dshDefaultPath: string;
+  readonly dshVerificationHistory: string;
+  readonly dshWebProviderHint: string;
   readonly launchPathLabel: string;
   readonly launchPathPlaceholder: string;
   readonly launchPathWorkbuddyHelp: string;
@@ -440,7 +455,6 @@ export interface RendererSettingsMessages {
   readonly launchPathCleanup: string;
   readonly connectionOfficialWebsite: string;
   readonly connectionOpenHarnessWeb: string;
-  readonly connectionDeepSeekTestedVersions: string;
   readonly connectionInstall: string;
   readonly connectionInstallDescription: string;
   readonly connectionInstallRunning: string;
@@ -517,13 +531,47 @@ export interface RendererSettingsMessages {
   readonly updateBackgroundDownloading: string;
   readonly updateBackgroundFailedTitle: string;
   readonly updateBackgroundFailedHint: string;
+  readonly updatePreferencesGroup: string;
+  readonly updateBackgroundStagingTitle: string;
+  readonly updateBackgroundStagingDescription: string;
+  readonly updatePreferencesSaveFailed: string;
   readonly updateNpmDownloadProgress: string;
   readonly updateAndRestart: string;
   readonly updateRestartToUpdate: string;
   readonly updateConfirmRunningTitle: string;
   readonly updateConfirmRunningDetail: string;
+  readonly updateConfirmAllFinishedTitle: string;
+  readonly updateConfirmAllFinishedDetail: string;
+  readonly updateConfirmUntitledSession: string;
+  readonly updateConfirmSubagentBadge: string;
+  readonly updateConfirmNotWaitableBadge: string;
+  readonly updateConfirmFallbackCountRow: string;
+  readonly updateConfirmBackgroundNote: string;
+  readonly updateConfirmAutoResumeLabel: string;
+  readonly updateConfirmAutoResumeHint: string;
   readonly updateConfirmCancel: string;
+  readonly updateConfirmRestartWhenIdle: string;
+  readonly updateConfirmRestartNow: string;
   readonly updateConfirmProceed: string;
+  readonly updateWaitingForIdleTitle: string;
+  readonly updateWaitingForIdleZeroTitle: string;
+  readonly updateWaitingForIdleDetail: string;
+  readonly updateWaitingForIdleDetailWithVersion: string;
+  readonly updateWaitingCancel: string;
+  readonly updateWaitingRestartNow: string;
+  readonly updateWaitingAutoResumeOn: string;
+  readonly updateRecoveryResumingTitle: string;
+  readonly updateRecoveryResumedTitle: string;
+  readonly updateRecoveryInterruptedTitle: string;
+  readonly updateRecoveryShowDetails: string;
+  readonly updateRecoveryHideDetails: string;
+  readonly updateRecoveryDismiss: string;
+  readonly updateRecoveryOpenSession: string;
+  readonly updateRecoveryStatusPending: string;
+  readonly updateRecoveryStatusResuming: string;
+  readonly updateRecoveryStatusResumed: string;
+  readonly updateRecoveryStatusFailed: string;
+  readonly updateRecoveryStatusManual: string;
   readonly updateChecking: string;
   readonly updatesDescription: string;
   readonly updateCheckAction: string;
@@ -534,6 +582,7 @@ export interface RendererSettingsMessages {
   readonly updateInstalling: string;
   readonly updateInstallingNpm: string;
   readonly updateRequestTimeout: string;
+  readonly updateCheckTimeoutRetained: string;
   readonly updateServiceUnavailable: string;
   readonly updateReconnecting: string;
   readonly updateResultUnavailable: string;
@@ -561,12 +610,24 @@ export interface RendererSettingsMessages {
   readonly updateDownloadFromReleases: string;
   readonly updateDownloadWindowsInstaller: string;
   readonly updateViewAnnouncement: string;
-  readonly updateOptionsGroup: string;
   readonly updateResourcesGroup: string;
   readonly updateAnnouncementRowTitle: string;
   readonly updateAnnouncementRowDescription: string;
   readonly updateReleasesRowTitle: string;
   readonly updateNotesTitle: string;
+  readonly updateCheckedJustNow: string;
+  readonly updateCheckedMinutesAgo: string;
+  readonly updateCheckedHoursAgo: string;
+  readonly updateCheckedAtTime: string;
+  readonly updateRefreshingBackground: string;
+  readonly updateHistoryCount: string;
+  readonly updateHistoryCountOne: string;
+  readonly updateVersionCurrentTag: string;
+  readonly updateVersionNewTag: string;
+  readonly updateHistoryDegradedHint: string;
+  readonly updateHistoryViewOnGitHub: string;
+  readonly updateHistoryNoNotes: string;
+  readonly updateHistoryLoading: string;
   readonly releaseAnnouncement: {
     readonly title: string;
     readonly acknowledge: string;
@@ -582,17 +643,6 @@ export interface RendererSettingsMessages {
   readonly githubStarCardBody: string;
   readonly githubStarCardThanks: string;
   readonly githubStarCardClose: string;
-  readonly macosSigningTitle: string;
-  readonly macosSigningDescription: string;
-  readonly macosSigningHelpLabel: string;
-  readonly macosSigningHelpLines: readonly string[];
-  readonly macosSigningStatusEnabled: string;
-  readonly macosSigningStatusNeedsResign: string;
-  readonly macosSigningEnableButton: string;
-  readonly macosSigningResignButton: string;
-  readonly macosSigningSettingUp: string;
-  readonly macosSigningRemoveButton: string;
-  readonly macosSigningRemoving: string;
   readonly aboutDescription: string;
   readonly aboutTagline: string;
   readonly aboutParagraphs: readonly string[];
@@ -669,7 +719,8 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   idleReleaseSection: "Resource management",
   resourcesTitle: "Resources",
   resourcesDescription:
-    "Configure automatic release for idle background sessions and inspect currently loaded sessions.",
+    "Manage idle background sessions, worktree storage locations, and local cache cleanup.",
+  storageWorktrees: storageWorktreesEnglish,
   idleReleaseTitle: "Release idle sessions",
   idleReleaseDescription:
     "Close background instances after the idle timeout; they resume on next use.",
@@ -800,6 +851,17 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   connectionStatus: "Status",
   connectionHostsScrollLeft: "Show previous Hosts",
   connectionHostsScrollRight: "Show more Hosts",
+  dshLaunchPathLabel: "DSH launch path",
+  dshLaunchPathPlaceholder: "Desktop folder or dsh CLI",
+  dshLaunchPathHelp:
+    "Use an absolute path to fix detection or switch installations. Restart CodexHost to apply.",
+  dshLaunchPathReset: "Reset path",
+  dshAdvancedSettings: "Advanced settings",
+  dshCustomPath: "Advanced settings · Custom path",
+  dshDefaultPath: "Advanced settings · No override",
+  dshVerificationHistory: "View verification history",
+  dshWebProviderHint:
+    "Desktop and Web use separate provider settings. If models are missing, configure them in Web.",
   launchPathLabel: "Installed application path",
   launchPathPlaceholder: "Installation folder, e.g. D:\\program\\WorkBuddy",
   launchPathWorkbuddyHelp:
@@ -831,8 +893,6 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
     "Saved. Restart codexhost and verify the connection. Then clear the old path in {source} manually and restart again.",
   connectionOfficialWebsite: "Visit official website",
   connectionOpenHarnessWeb: "Open DeepSeek Harness Web",
-  connectionDeepSeekTestedVersions:
-    "Supported DSH versions: 0.1.7-rc.1, 0.1.7-rc.2, 0.2.0-rc.1, 0.2.0-rc.2, 0.2.1-rc.1, 0.2.1-rc.2, 0.2.1-rc.3, 0.2.1-rc.4, 0.2.1-rc.5, 0.2.2-rc.1, 0.2.2-rc.2, 0.2.2-rc.3, 0.2.2-rc.4, 0.2.2-rc.5, 0.3.0-rc.1, 0.3.0-rc.2 and 0.3.0-rc.3. Versions newer than 0.3.0-rc.3 can be tried, but compatibility may be limited; versions older than 0.1.7-rc.1 must be upgraded first.",
   connectionInstall: "Install",
   connectionInstallDescription: "This Harness was not detected.",
   connectionInstallRunning:
@@ -920,14 +980,55 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   updateBackgroundFailedTitle: "New version v{version} found, but background download failed.",
   updateBackgroundFailedHint:
     "You can retry automatic update, or install manually using the command or GitHub Release link below.",
+  updatePreferencesGroup: "Update preferences",
+  updateBackgroundStagingTitle: "Download updates in the background",
+  updateBackgroundStagingDescription:
+    "When off, CodexHost still checks for updates and notifies you, but downloads the package only when you start an update.",
+  updatePreferencesSaveFailed: "Could not save update preference. Please try again.",
   updateNpmDownloadProgress: "Downloading npm packages ({completed}/{total} · {percent}%)",
   updateAndRestart: "Update",
   updateRestartToUpdate: "Restart to update",
-  updateConfirmRunningTitle: "Restart with running sessions?",
+  updateConfirmRunningTitle: "Sessions are still running",
   updateConfirmRunningDetail:
-    "{count} session(s) are currently running. Restarting to update will interrupt them. Chat history is preserved, and interrupted tasks will not resume automatically.",
+    "{count} session(s) are currently running. Wait for them to finish or restart now.",
+  updateConfirmAllFinishedTitle: "Ready to restart",
+  updateConfirmAllFinishedDetail:
+    "All running sessions have finished. You can restart to update now.",
+  updateConfirmUntitledSession: "Untitled session",
+  updateConfirmSubagentBadge: "Subagent",
+  updateConfirmNotWaitableBadge: "Won’t wait",
+  updateConfirmFallbackCountRow: "{count} active session(s) running",
+  updateConfirmBackgroundNote:
+    "Background terminals and long-running commands are not waited for and will stop on restart.",
+  updateConfirmAutoResumeLabel:
+    "Auto-resume these sessions and keep queued messages after immediate restart",
+  updateConfirmAutoResumeHint: "If unchecked, queued follow-ups are kept and paused by default.",
   updateConfirmCancel: "Cancel",
-  updateConfirmProceed: "Restart and update",
+  updateConfirmRestartWhenIdle: "Restart when done",
+  updateConfirmRestartNow: "Restart now",
+  updateConfirmProceed: "Restart now",
+  updateWaitingForIdleTitle: "Waiting for {count} session(s) to finish before restarting…",
+  updateWaitingForIdleZeroTitle: "All sessions finished, preparing to restart…",
+  updateWaitingForIdleDetail:
+    "CodexHost will install the update and restart automatically once active sessions finish.",
+  updateWaitingForIdleDetailWithVersion:
+    "Target v{version} · Will install and restart automatically once active sessions finish.",
+  updateWaitingCancel: "Cancel waiting",
+  updateWaitingRestartNow: "Restart now",
+  updateWaitingAutoResumeOn: "Auto-resume enabled if restarted early",
+  updateRecoveryResumingTitle: "Updated to v{version} · Auto-resuming {count} session(s)",
+  updateRecoveryResumedTitle: "Updated to v{version} · Auto-resumed {count} session(s)",
+  updateRecoveryInterruptedTitle:
+    "Updated to v{version} · {count} session(s) interrupted on restart",
+  updateRecoveryShowDetails: "Details",
+  updateRecoveryHideDetails: "Hide",
+  updateRecoveryDismiss: "Dismiss",
+  updateRecoveryOpenSession: "Open",
+  updateRecoveryStatusPending: "Queued",
+  updateRecoveryStatusResuming: "Resuming",
+  updateRecoveryStatusResumed: "Resumed",
+  updateRecoveryStatusFailed: "Failed",
+  updateRecoveryStatusManual: "Needs action",
   updateChecking: "Checking for updates...",
   updatesDescription: "Check for new releases, review changelogs, and manage installation.",
   updateCheckAction: "Check for updates",
@@ -939,6 +1040,7 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   updateInstallingNpm: "Installing update through npm...",
   updateRequestTimeout:
     "The update service did not respond. Download the latest version from GitHub Releases below.",
+  updateCheckTimeoutRetained: "Update check timed out. Showing the last known update status.",
   updateServiceUnavailable:
     "Automatic updates are unavailable right now. Download the latest version from GitHub Releases below.",
   updateReconnecting: "Waiting for the update service to reconnect...",
@@ -974,12 +1076,24 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   updateDownloadFromReleases: "Download from GitHub Releases",
   updateDownloadWindowsInstaller: "Download Windows installer",
   updateViewAnnouncement: "View release announcement",
-  updateOptionsGroup: "Update options",
   updateResourcesGroup: "Releases & manual install",
   updateAnnouncementRowTitle: "Release announcement",
   updateAnnouncementRowDescription: "Highlights and key changes in this release.",
   updateReleasesRowTitle: "GitHub Releases",
-  updateNotesTitle: "Release notes",
+  updateNotesTitle: "Changelog",
+  updateCheckedJustNow: "Checked just now",
+  updateCheckedMinutesAgo: "Checked {minutes}m ago",
+  updateCheckedHoursAgo: "Checked {hours}h ago",
+  updateCheckedAtTime: "Checked {time}",
+  updateRefreshingBackground: "Refreshing…",
+  updateHistoryCount: "{count} releases",
+  updateHistoryCountOne: "1 release",
+  updateVersionCurrentTag: "Current",
+  updateVersionNewTag: "New",
+  updateHistoryDegradedHint: "Release history is currently unavailable; showing cached notes only.",
+  updateHistoryViewOnGitHub: "View v{version} on GitHub",
+  updateHistoryNoNotes: "No release notes provided for this version.",
+  updateHistoryLoading: "Loading release history…",
   releaseAnnouncement: Object.freeze({
     title: "Release announcement",
     acknowledge: "Got it",
@@ -996,20 +1110,6 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   githubStarCardBody: "Enjoying CodexHost? A GitHub star helps more developers find it.",
   githubStarCardThanks: "Thanks for starring CodexHost!",
   githubStarCardClose: "Dismiss",
-  macosSigningTitle: "Keep macOS permissions after updates",
-  macosSigningDescription: "Keep notification and microphone permissions across updates.",
-  macosSigningHelpLabel: "How local signing keeps macOS permissions",
-  macosSigningHelpLines: Object.freeze([
-    "Verified once on this Mac with a local signing certificate.",
-    "Future DMG updates reuse the same local identity so macOS does not reset app permissions.",
-  ]),
-  macosSigningStatusEnabled: "On",
-  macosSigningStatusNeedsResign: "Needs re-sign",
-  macosSigningEnableButton: "Enable",
-  macosSigningResignButton: "Re-sign",
-  macosSigningSettingUp: "Verifying...",
-  macosSigningRemoveButton: "Turn off",
-  macosSigningRemoving: "Turning off...",
   aboutDescription: "Product overview, open-source links, and local support tools.",
   aboutTagline: "Multi-Agent workbench synced across desktop, web, and mobile",
   aboutParagraphs: Object.freeze([
@@ -1157,7 +1257,8 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   },
   idleReleaseSection: "资源管理",
   resourcesTitle: "资源管理",
-  resourcesDescription: "控制空闲后台会话的自动释放策略，并实时查看当前已加载的后台会话。",
+  resourcesDescription: "管理空闲后台会话释放策略、托管 Worktree 存储目录与本地安全缓存。",
+  storageWorktrees: storageWorktreesChinese,
   idleReleaseTitle: "自动释放空闲会话",
   idleReleaseDescription: "空闲超时后关闭后台实例，再次使用时自动恢复。",
   idleReleaseHelpLabel: "自动释放空闲会话说明",
@@ -1282,6 +1383,15 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   connectionStatus: "状态",
   connectionHostsScrollLeft: "查看前面的 Host",
   connectionHostsScrollRight: "查看更多 Host",
+  dshLaunchPathLabel: "DSH 启动路径",
+  dshLaunchPathPlaceholder: "桌面端安装目录或 dsh 命令的绝对路径",
+  dshLaunchPathHelp: "自动发现失败或切换安装版本时填写。修改后重启 CodexHost 生效。",
+  dshLaunchPathReset: "恢复默认路径",
+  dshAdvancedSettings: "高级设置",
+  dshCustomPath: "高级设置 · 自定义路径",
+  dshDefaultPath: "高级设置 · 未指定路径",
+  dshVerificationHistory: "查看完整验证记录",
+  dshWebProviderHint: "桌面端与 Web 的模型服务配置相互独立。缺少模型时，请在 Web 中配置。",
   launchPathLabel: "应用安装路径",
   launchPathPlaceholder: "填写安装目录，例如 D:\\program\\WorkBuddy",
   launchPathWorkbuddyHelp:
@@ -1307,8 +1417,6 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
     "已保存。重启 codexhost 并确认连接正常后，再手动清除 {source} 的旧路径并再次重启。",
   connectionOfficialWebsite: "访问官网",
   connectionOpenHarnessWeb: "打开 DeepSeek Harness Web",
-  connectionDeepSeekTestedVersions:
-    "支持 DSH 版本：0.1.7-rc.1、0.1.7-rc.2、0.2.0-rc.1、0.2.0-rc.2、0.2.1-rc.1、0.2.1-rc.2、0.2.1-rc.3、0.2.1-rc.4、0.2.1-rc.5、0.2.2-rc.1、0.2.2-rc.2、0.2.2-rc.3、0.2.2-rc.4、0.2.2-rc.5、0.3.0-rc.1、0.3.0-rc.2 和 0.3.0-rc.3。高于 0.3.0-rc.3 的版本可以尝试连接，但适配度可能有限；低于 0.1.7-rc.1 的版本需要先升级。",
   connectionInstall: "安装",
   connectionInstallDescription: "尚未检测到该 Harness。",
   connectionInstallRunning: "正在所选 Host 上安装，离开页面不会中断。安装后可能仍需登录或配置。",
@@ -1391,14 +1499,48 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   updateBackgroundFailedTitle: "已发现新版本 v{version}，后台自动下载失败",
   updateBackgroundFailedHint:
     "你可以点击重试，或直接使用下方的手动更新命令与 GitHub Release 下载链接安装。",
+  updatePreferencesGroup: "更新偏好",
+  updateBackgroundStagingTitle: "后台自动预下载更新",
+  updateBackgroundStagingDescription:
+    "关闭后仍会自动检查更新并提醒，仅在你手动点击更新时再下载安装包。",
+  updatePreferencesSaveFailed: "无法保存更新偏好，请重试。",
   updateNpmDownloadProgress: "正在下载 npm 安装包（{completed}/{total} · {percent}%）",
   updateAndRestart: "更新",
   updateRestartToUpdate: "重启以更新",
-  updateConfirmRunningTitle: "确认中断运行中的会话并重启？",
-  updateConfirmRunningDetail:
-    "当前有 {count} 个会话正在运行。重启以应用更新将中断这些任务；聊天记录会保留，中断的任务不会自动续跑。",
+  updateConfirmRunningTitle: "有会话正在运行",
+  updateConfirmRunningDetail: "当前有 {count} 个会话正在运行，可等待完成后重启，或立即更新。",
+  updateConfirmAllFinishedTitle: "可以立即重启更新",
+  updateConfirmAllFinishedDetail: "所有运行中会话已完成，现在可以直接重启以应用更新。",
+  updateConfirmUntitledSession: "未命名会话",
+  updateConfirmSubagentBadge: "子会话",
+  updateConfirmNotWaitableBadge: "不可等待",
+  updateConfirmFallbackCountRow: "当前有 {count} 个会话正在运行",
+  updateConfirmBackgroundNote: "后台终端与常驻命令不会等待，重启时会停止。",
+  updateConfirmAutoResumeLabel: "立即重启后自动续跑上述会话，并保留排队消息",
+  updateConfirmAutoResumeHint: "取消勾选时，排队中的追问将保留并默认暂停。",
   updateConfirmCancel: "取消",
-  updateConfirmProceed: "确认重启并更新",
+  updateConfirmRestartWhenIdle: "完成后重启",
+  updateConfirmRestartNow: "立即重启",
+  updateConfirmProceed: "立即重启",
+  updateWaitingForIdleTitle: "等待 {count} 个会话完成后自动重启…",
+  updateWaitingForIdleZeroTitle: "会话已完成，正在准备重启更新…",
+  updateWaitingForIdleDetail: "活跃会话全部结束后，将自动安装更新并重启。",
+  updateWaitingForIdleDetailWithVersion: "目标版本 v{version} · 活跃会话结束后自动安装并重启。",
+  updateWaitingCancel: "取消等待",
+  updateWaitingRestartNow: "立即重启",
+  updateWaitingAutoResumeOn: "若提前立即重启，将自动续跑上述会话",
+  updateRecoveryResumingTitle: "已更新至 v{version}，正在后台自动续跑 {count} 个会话",
+  updateRecoveryResumedTitle: "已更新至 v{version}，已自动续跑 {count} 个会话",
+  updateRecoveryInterruptedTitle: "已更新至 v{version}，有 {count} 个会话在重启时中断",
+  updateRecoveryShowDetails: "查看会话",
+  updateRecoveryHideDetails: "收起",
+  updateRecoveryDismiss: "关闭",
+  updateRecoveryOpenSession: "打开",
+  updateRecoveryStatusPending: "等待续跑",
+  updateRecoveryStatusResuming: "续跑中",
+  updateRecoveryStatusResumed: "已续跑",
+  updateRecoveryStatusFailed: "续跑失败",
+  updateRecoveryStatusManual: "待继续",
   updateChecking: "正在检查更新...",
   updatesDescription: "检查版本更新、查看更新日志并管理安装方式。",
   updateCheckAction: "检查更新",
@@ -1409,6 +1551,7 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   updateInstalling: "正在安装更新...",
   updateInstallingNpm: "正在通过 npm 安装...",
   updateRequestTimeout: "更新服务未响应，请通过下方 GitHub Releases 手动下载最新版本。",
+  updateCheckTimeoutRetained: "本次检查更新超时，当前仍保留上次获取的更新状态。",
   updateServiceUnavailable: "暂时无法自动更新，请通过下方 GitHub Releases 手动下载最新版本。",
   updateReconnecting: "正在等待更新服务重新连接...",
   updateResultUnavailable: "暂时无法确认更新结果，请稍后重新打开更新页面查看。",
@@ -1439,12 +1582,24 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   updateDownloadFromReleases: "前往 GitHub Releases 下载",
   updateDownloadWindowsInstaller: "下载 Windows 安装包",
   updateViewAnnouncement: "查看本版公告",
-  updateOptionsGroup: "更新选项",
   updateResourcesGroup: "发布与获取",
   updateAnnouncementRowTitle: "本版更新公告",
   updateAnnouncementRowDescription: "查看当前版本的重点更新与亮点。",
   updateReleasesRowTitle: "GitHub Releases",
   updateNotesTitle: "更新日志",
+  updateCheckedJustNow: "上次检查：刚刚",
+  updateCheckedMinutesAgo: "上次检查：{minutes} 分钟前",
+  updateCheckedHoursAgo: "上次检查：{hours} 小时前",
+  updateCheckedAtTime: "上次检查：{time}",
+  updateRefreshingBackground: "后台刷新中…",
+  updateHistoryCount: "{count} 个版本",
+  updateHistoryCountOne: "1 个版本",
+  updateVersionCurrentTag: "当前版本",
+  updateVersionNewTag: "新版本",
+  updateHistoryDegradedHint: "历史版本列表暂不可用，仅展示当前已缓存的版本说明。",
+  updateHistoryViewOnGitHub: "在 GitHub 查看 v{version}",
+  updateHistoryNoNotes: "该版本暂无详细更新说明。",
+  updateHistoryLoading: "正在加载版本历史…",
   releaseAnnouncement: Object.freeze({
     title: "更新公告",
     acknowledge: "我知道了",
@@ -1460,20 +1615,6 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   githubStarCardBody: "CodexHost 用着顺手吗？点个 Star 支持一下开源吧。",
   githubStarCardThanks: "感谢你的 Star 支持！",
   githubStarCardClose: "关闭",
-  macosSigningTitle: "更新后保留系统权限",
-  macosSigningDescription: "更新后无需重新授予通知、麦克风等系统权限。",
-  macosSigningHelpLabel: "了解本机签名如何保留系统权限",
-  macosSigningHelpLines: Object.freeze([
-    "仅需在本机验证一次，通过本机自签证书保持应用签名身份一致。",
-    "开启后，后续 DMG 更新会自动复用同一签名，避免系统重置通知与麦克风权限。",
-  ]),
-  macosSigningStatusEnabled: "已开启",
-  macosSigningStatusNeedsResign: "需重新验证",
-  macosSigningEnableButton: "开启",
-  macosSigningResignButton: "重新验证",
-  macosSigningSettingUp: "验证中…",
-  macosSigningRemoveButton: "关闭",
-  macosSigningRemoving: "关闭中…",
   aboutDescription: "了解 CodexHost 的产品定位、开源仓库与本机工具入口。",
   aboutTagline: "多 Agent 协作工作台，桌面、Web 与手机实时同步",
   aboutParagraphs: Object.freeze([

@@ -86,6 +86,7 @@ test("HTTP and WebSocket share remote provider identity, fail closed, expire and
     tokens,
     new RequestTrust(undefined),
     new CredentialConnections(),
+    undefined,
     provider,
   );
   const server = createServer((request, response) => {

@@ -19,6 +19,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import { createPortal } from "react-dom";
 import { isMobileDevice } from "./focus.ts";
+import { observeComposition } from "./keyboard-composition.ts";
+import { isShellResizing } from "./shell-resize.ts";
+import { topModal } from "./useModalLayer.ts";
 import { highlightResponseRanges, lastSelectionRect } from "./ResponseAnnotationMarks.tsx";
 import {
   captureResponseAnnotationAnchor,
@@ -38,6 +41,15 @@ export interface SelectionAnnotationDraft {
   readonly text: string;
   readonly annotation?: string;
   readonly anchor?: ResponseAnnotationAnchor;
+}
+
+/** Optional extra action rendered beside the default selection actions. */
+export interface SelectionExtraAction {
+  readonly id: string;
+  readonly label: string;
+  /** When provided, the action is only offered for hosts that satisfy this check. */
+  readonly available?: ((host: Element) => boolean) | undefined;
+  readonly onSelect: (draft: SelectionAnnotationDraft, host: Element) => boolean;
 }
 
 /** Owner-provided copy for the action. */
@@ -75,6 +87,7 @@ function isMobileTouch(event: PointerEvent, origin: Element | null): boolean {
   if (event.pointerType !== "touch" || !origin?.closest("[data-selection-answer]")) return false;
   const { userAgentData } = navigator as Navigator & { userAgentData?: { platform?: string } };
   return (
+    "__codexhostMobileHostSwitcher" in window ||
     "__codexhostAndroidHostSwitcher" in window ||
     userAgentData?.platform === "Android" ||
     isMobileDevice()
@@ -252,12 +265,20 @@ interface ComposingSelection extends AnswerSelection {
 export function SelectionActions({
   labels,
   onAdd,
+  canAdd,
+  canComment,
+  extraActions,
   container,
   portalZIndex,
   onComposingAnswerChange,
 }: {
   labels: SelectionActionsLabels;
   onAdd: (annotation: SelectionAnnotationDraft, host: Element) => boolean;
+  /** When provided, "addToChat" is only offered for hosts that satisfy this check. */
+  canAdd?: ((host: Element) => boolean) | undefined;
+  /** When provided, "comment" is only offered for hosts that satisfy this check. */
+  canComment?: ((host: Element) => boolean) | undefined;
+  extraActions?: readonly SelectionExtraAction[] | undefined;
   container: RefObject<Element | null>;
   /** The toolbar and note editor are both portaled outside the originating surface. */
   portalZIndex?: number | undefined;
@@ -275,6 +296,16 @@ export function SelectionActions({
   // Selection dismissed with Escape stays suppressed until the user clears or changes selection.
   const dismissedRef = useRef<{ host: Element; text: string } | null>(null);
   const visibleSelectionRef = useRef<AnswerSelection | null>(null);
+  // Mirrors whether a non-collapsed selection may exist for this container so
+  // idle scroll events short-circuit without walking the DOM or querying Selection.
+  const hasNonCollapsedSelectionRef = useRef(false);
+
+  const syncLiveSelectionPresence = useCallback((): boolean => {
+    const live = window.getSelection();
+    const active = live !== null && live.rangeCount > 0 && !live.isCollapsed;
+    hasNonCollapsedSelectionRef.current = active;
+    return active;
+  }, []);
 
   const updateSelection = useCallback((next: AnswerSelection | null) => {
     visibleSelectionRef.current = next;
@@ -292,6 +323,7 @@ export function SelectionActions({
     // Keep the latest range endpoints even when the selected text and line
     // remain unchanged; repeated prose can otherwise retain an old anchor.
     const result = readSelection(container.current, mobileTouchRef.current);
+    hasNonCollapsedSelectionRef.current = result.kind !== "none";
     if (result.kind === "offscreen") {
       // Preserve Escape dismissal across offscreen scroll; only hide the popover temporarily.
       const dismissed = dismissedRef.current;
@@ -337,6 +369,8 @@ export function SelectionActions({
   }, [sync]);
 
   useEffect(() => {
+    syncLiveSelectionPresence();
+    const composition = observeComposition(document);
     const clearDragSuppression = (): void => {
       if (!suppressRef.current) return;
       suppressRef.current = false;
@@ -347,6 +381,7 @@ export function SelectionActions({
     const onPointerMoveWhileSuppressed = (event: PointerEvent): void => {
       if (event.buttons === 0) {
         clearDragSuppression();
+        syncLiveSelectionPresence();
         schedule();
       }
     };
@@ -354,6 +389,11 @@ export function SelectionActions({
     // selection settle without one.
     const onPointerUp = (): void => {
       clearDragSuppression();
+      syncLiveSelectionPresence();
+      schedule();
+    };
+    const onKeyUp = (): void => {
+      syncLiveSelectionPresence();
       schedule();
     };
     const onPointerDown = (event: PointerEvent): void => {
@@ -365,6 +405,11 @@ export function SelectionActions({
       if (origin?.closest("[data-selection-actions]") != null) return;
       // Right-click or secondary buttons do not start a drag selection.
       if (event.button !== 0) return;
+      // Preserve an open comment card while the user has typed a draft so an
+      // accidental outside click does not discard unsaved note text.
+      if (composingRef.current && (commentFieldRef.current?.value.trim() ?? "") !== "") {
+        return;
+      }
       // Long-press may end in pointercancel. Keep its input type through handle drags.
       mobileTouchRef.current = isMobileTouch(event, origin);
       suppressRef.current = true;
@@ -374,8 +419,7 @@ export function SelectionActions({
       closeComposing();
     };
     const onSelectionChange = (): void => {
-      const live = window.getSelection();
-      if (live === null || live.rangeCount === 0 || live.isCollapsed) {
+      if (!syncLiveSelectionPresence()) {
         dismissedRef.current = null;
         updateSelection(null);
         return;
@@ -383,6 +427,16 @@ export function SelectionActions({
       schedule();
     };
     const onScroll = (event: Event): void => {
+      if (
+        !composingRef.current &&
+        visibleSelectionRef.current === null &&
+        !hasNonCollapsedSelectionRef.current
+      ) {
+        return;
+      }
+      if (!composingRef.current && visibleSelectionRef.current === null && isShellResizing()) {
+        return;
+      }
       // The note field scrolls itself when its text overflows; that is not
       // the transcript moving away from the passage.
       const target = event.target;
@@ -428,15 +482,15 @@ export function SelectionActions({
     const onKeyDown = (event: KeyboardEvent): void => {
       mobileTouchRef.current = false;
       clearDragSuppression();
-      const visible = visibleSelectionRef.current;
-      if (
-        event.key !== "Escape" ||
-        event.defaultPrevented ||
-        event.isComposing ||
-        composingRef.current ||
-        visible === null
-      )
+      if (event.key !== "Escape" || event.defaultPrevented || composition.guards(event)) return;
+      if (composingRef.current) {
+        if (topModal(document) !== undefined) return;
+        event.preventDefault();
+        closeComposing();
         return;
+      }
+      const visible = visibleSelectionRef.current;
+      if (visible === null) return;
       event.preventDefault();
       dismissedRef.current = { host: visible.host, text: visible.text };
       updateSelection(null);
@@ -449,7 +503,7 @@ export function SelectionActions({
     window.addEventListener("blur", onPointerUp);
     document.addEventListener("selectionchange", onSelectionChange);
     document.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", schedule);
+    window.addEventListener("keyup", onKeyUp);
     // Capture also observes non-bubbling scrolls in the containing chat scrollport.
     window.addEventListener("scroll", onScroll, true);
     return () => {
@@ -462,12 +516,13 @@ export function SelectionActions({
       window.removeEventListener("blur", onPointerUp);
       document.removeEventListener("selectionchange", onSelectionChange);
       document.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("keyup", schedule);
+      window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("scroll", onScroll, true);
+      composition.dispose();
       if (frameRef.current !== null) window.cancelAnimationFrame(frameRef.current);
       frameRef.current = null;
     };
-  }, [closeComposing, container, schedule, updateSelection]);
+  }, [closeComposing, container, schedule, syncLiveSelectionPresence, updateSelection]);
 
   const composingRect = composing?.rect;
   const composingRange = composing?.range;
@@ -533,6 +588,7 @@ export function SelectionActions({
               : { text: composing.text, annotation: comment, anchor: composing.anchor };
           if (!onAdd(annotation, composing.host)) return false;
           if (composing.host.isConnected) clearSelection(composing.host);
+          syncLiveSelectionPresence();
           closeComposing();
           return true;
         }}
@@ -542,6 +598,11 @@ export function SelectionActions({
     );
   }
   if (selection === null) return null;
+  const showAdd = canAdd === undefined || canAdd(selection.host);
+  const showComment = canComment === undefined || canComment(selection.host);
+  const visibleExtraActions =
+    extraActions?.filter((action) => action.available?.(selection.host) !== false) ?? [];
+  if (!showAdd && !showComment && visibleExtraActions.length === 0) return null;
   const placed = placeSelection(selection.rect, 0, selection.touchBounds);
   const stillInTranscript = (): boolean =>
     selection.host.isConnected && container.current?.contains(selection.host) === true;
@@ -563,64 +624,90 @@ export function SelectionActions({
         event.preventDefault();
       }}
     >
-      <button
-        type="button"
-        className={css.action}
-        onClick={() => {
-          if (!stillInTranscript()) return;
-          // Streaming answers can still append text while a long turn runs, so attach
-          // text-only annotations without fragile DOM offsets until the answer settles.
-          const anchor = selection.host.hasAttribute("data-selection-answer-streaming")
-            ? undefined
-            : captureResponseAnnotationAnchor(selection.host, selection.range);
-          const annotation: SelectionAnnotationDraft =
-            anchor === undefined ? { text: selection.text } : { text: selection.text, anchor };
-          if (!onAdd(annotation, selection.host)) return;
-          clearSelection(selection.host);
-          updateSelection(null);
-        }}
-      >
-        <svg
-          width="13"
-          height="13"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
+      {showAdd && (
+        <button
+          type="button"
+          className={css.action}
+          onClick={() => {
+            if (!stillInTranscript() || canAdd?.(selection.host) === false) return;
+            // Streaming answers can still append text while a long turn runs, so attach
+            // text-only annotations without fragile DOM offsets until the answer settles.
+            const anchor = selection.host.hasAttribute("data-selection-answer-streaming")
+              ? undefined
+              : captureResponseAnnotationAnchor(selection.host, selection.range);
+            const annotation: SelectionAnnotationDraft =
+              anchor === undefined ? { text: selection.text } : { text: selection.text, anchor };
+            if (!onAdd(annotation, selection.host)) return;
+            clearSelection(selection.host);
+            syncLiveSelectionPresence();
+            updateSelection(null);
+          }}
         >
-          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-          <path d="M12 7v6" />
-          <path d="M9 10h6" />
-        </svg>
-        <span>{labels.addToChat}</span>
-      </button>
-      <button
-        type="button"
-        className={css.action}
-        onClick={() => {
-          if (!stillInTranscript()) return;
-          // Capture the live range before the card focuses its input and the
-          // browser collapses the page selection. While streaming, omit the DOM
-          // offset anchor so text-only comments attach reliably even mid-turn.
-          const anchor = selection.host.hasAttribute("data-selection-answer-streaming")
-            ? undefined
-            : captureResponseAnnotationAnchor(selection.host, selection.range);
-          clearSelection(selection.host);
-          // Set before state so a selection frame already queued sees the card.
-          composingRef.current = true;
-          setComposing({
-            ...selection,
-            anchor,
-            placement: placeSelection(selection.rect, COMMENT_CARD_HEIGHT),
-          });
-          updateSelection(null);
-        }}
-      >
-        <span>{labels.comment}</span>
-      </button>
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            <path d="M12 7v6" />
+            <path d="M9 10h6" />
+          </svg>
+          <span>{labels.addToChat}</span>
+        </button>
+      )}
+      {showComment && (
+        <button
+          type="button"
+          className={css.action}
+          onClick={() => {
+            if (!stillInTranscript() || canComment?.(selection.host) === false) return;
+            // Capture the live range before the card focuses its input and the
+            // browser collapses the page selection. While streaming, omit the DOM
+            // offset anchor so text-only comments attach reliably even mid-turn.
+            const anchor = selection.host.hasAttribute("data-selection-answer-streaming")
+              ? undefined
+              : captureResponseAnnotationAnchor(selection.host, selection.range);
+            clearSelection(selection.host);
+            syncLiveSelectionPresence();
+            // Set before state so a selection frame already queued sees the card.
+            composingRef.current = true;
+            setComposing({
+              ...selection,
+              anchor,
+              placement: placeSelection(selection.rect, COMMENT_CARD_HEIGHT),
+            });
+            updateSelection(null);
+          }}
+        >
+          <span>{labels.comment}</span>
+        </button>
+      )}
+      {visibleExtraActions.map((action) => (
+        <button
+          key={action.id}
+          type="button"
+          className={css.action}
+          data-selection-extra-action={action.id}
+          onClick={() => {
+            if (!stillInTranscript() || action.available?.(selection.host) === false) return;
+            const anchor = captureResponseAnnotationAnchor(selection.host, selection.range);
+            const draft: SelectionAnnotationDraft =
+              anchor === undefined ? { text: selection.text } : { text: selection.text, anchor };
+            if (!action.onSelect(draft, selection.host)) return;
+            clearSelection(selection.host);
+            syncLiveSelectionPresence();
+            updateSelection(null);
+          }}
+        >
+          <span>{action.label}</span>
+        </button>
+      ))}
     </div>,
     document.body,
   );

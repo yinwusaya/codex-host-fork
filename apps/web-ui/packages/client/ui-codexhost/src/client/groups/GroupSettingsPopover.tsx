@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import clsx from "clsx";
-import { ChevronRight, Users } from "lucide-react";
+import { ArrowRight01Icon, LinkSquare02Icon, UserMultiple02Icon } from "@hugeicons/core-free-icons";
 import {
   MAX_GROUP_AGENT_HOPS,
   resolveGroupMaxAgentHops,
@@ -27,9 +27,14 @@ import {
   Menu,
   PortalContainerProvider,
   Switch,
+  UiIcon,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import { SelectField } from "../SelectField.tsx";
-import { canConfigureGroupRoomAvatar, parseGroupMaxAgentHopsInput } from "./derive.ts";
+import {
+  canConfigureGroupLightweightMode,
+  canConfigureGroupRoomAvatar,
+  parseGroupMaxAgentHopsInput,
+} from "./derive.ts";
 import { GroupAvatarPopover } from "./GroupAvatarPopover.tsx";
 import { useImeGuard } from "./ime-guard.ts";
 import {
@@ -40,6 +45,7 @@ import {
   type PendingReplyPolicy,
   type ReplyPolicySelectionId,
 } from "./reply-target.ts";
+import { buildGroupRoomWindowRoute, openRouteInNewWindow } from "../open-in-new-window.ts";
 import type { GroupStore } from "./store.ts";
 import css from "./GroupSettingsPopover.module.css";
 
@@ -541,6 +547,30 @@ export function GroupSettingsContent({
             </div>
           )}
 
+          {leaderModeActive && canConfigureGroupLightweightMode(room) && (
+            <div className={css.switchRow} data-group-lightweight-row="">
+              <div className={css.switchCopy}>
+                <span className={css.label}>{t("editor.lightweightMode")}</span>
+                <div className={css.hint}>{t("editor.lightweightModeDesc")}</div>
+              </div>
+              <Switch
+                checked={room.lightweightMode === true}
+                label={t("editor.lightweightMode")}
+                onChange={(next) => {
+                  void groupStore
+                    .updateRoom({ roomId: room.roomId, lightweightMode: next })
+                    .catch((err: unknown) => {
+                      onNotify(
+                        t("settings.lightweightMode.updateFailed", {
+                          message: err instanceof Error ? err.message : String(err),
+                        }),
+                      );
+                    });
+                }}
+              />
+            </div>
+          )}
+
           <div className={css.switchRow}>
             <div className={css.switchCopy}>
               <span className={css.label}>{allowMentionsLabel}</span>
@@ -716,18 +746,13 @@ export function GroupSettingsContent({
                 }}
               >
                 <span className={css.membersEntryLeft}>
-                  <Users
-                    size={14}
-                    strokeWidth={1.7}
-                    className={css.membersEntryIcon}
-                    aria-hidden="true"
-                  />
+                  <UiIcon icon={UserMultiple02Icon} size={14} className={css.membersEntryIcon} />
                   <span className={css.membersEntryLabel}>{t("settings.members.manageEntry")}</span>
                   <span className={css.membersEntryCount}>{members.length}</span>
                 </span>
                 <span className={css.membersEntryRight}>
                   <span>{t("settings.members.manageAction")}</span>
-                  <ChevronRight size={14} strokeWidth={1.7} aria-hidden="true" />
+                  <UiIcon icon={ArrowRight01Icon} size={14} />
                 </span>
               </button>
             </>
@@ -747,6 +772,24 @@ export function GroupSettingsContent({
           >
             {room.pinned ? <IconPinFillRegular size={13} /> : <IconPinOutlineRegular size={13} />}
             <span>{room.pinned ? t("settings.unpin") : t("settings.pin")}</span>
+          </button>
+
+          <button
+            type="button"
+            className={css.pinBtn}
+            onClick={() => {
+              handleClose();
+              void openRouteInNewWindow(buildGroupRoomWindowRoute(room.roomId), room.title).then(
+                (result) => {
+                  if (!result.ok) {
+                    onNotify(t("settings.openInNewWindowFailed", { message: result.error }));
+                  }
+                },
+              );
+            }}
+          >
+            <UiIcon icon={LinkSquare02Icon} size={13} />
+            <span>{t("settings.openInNewWindow")}</span>
           </button>
 
           <button

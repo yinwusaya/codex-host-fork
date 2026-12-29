@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { parseHostUsage, type HostUsage, type HarnessUsageEntry } from "@codexhost/harness-adapter";
 import { HarnessUsageSourceChangedError } from "@codexhost/harness-adapter/usage-statistics";
 import {
@@ -42,15 +43,29 @@ export function createCodexSessionHistoryReader(environment: NodeJS.ProcessEnv) 
     );
     return !dirsChanged;
   };
+  /** An active Turn can append while its rollout is read; retry a bounded number of times. */
   const read = async (
+    ...args: Parameters<typeof readOnce>
+  ): Promise<CodexSessionHistory | null> => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await readOnce(...args);
+      } catch (error) {
+        if (attempt >= 2 || !HarnessUsageSourceChangedError.is(error)) throw error;
+      }
+      await delay(50 * (attempt + 1), undefined, { signal: args[1] });
+    }
+  };
+  const readOnce = async (
     sessionId: string,
     signal: AbortSignal,
     limit?: number,
     ancestors: string[] = [],
+    includeInherited = true,
   ): Promise<CodexSessionHistory | null> => {
     if (ancestors.includes(sessionId) || ancestors.length >= 16)
       throw new Error("Invalid Codex history ancestry");
-    const key = JSON.stringify([sessionId, limit]);
+    const key = JSON.stringify([sessionId, limit, includeInherited]);
     const cached = cache.get(key);
     if (cached) {
       const matches = await Promise.all(
@@ -70,7 +85,7 @@ export function createCodexSessionHistoryReader(environment: NodeJS.ProcessEnv) 
         complete = false;
       },
       onInheritedHistory: (metadata) => {
-        inherited = metadata;
+        if (includeInherited) inherited = metadata;
       },
       onTokenCount: (info) => {
         snapshot = rolloutTokenSnapshot(info) ?? snapshot;
@@ -95,7 +110,7 @@ export function createCodexSessionHistoryReader(environment: NodeJS.ProcessEnv) 
       fingerprint: source.fingerprint,
     };
     const dependencies: Dependency[] = [selfDependency];
-    if (inherited) {
+    if (includeInherited && inherited) {
       const base = object(inherited.history_base);
       const parentId = base?.thread_id;
       const end = base?.end_ordinal_exclusive;
@@ -110,7 +125,7 @@ export function createCodexSessionHistoryReader(environment: NodeJS.ProcessEnv) 
         complete = false;
       else {
         try {
-          const parent = await read(parentId, signal, end, [...ancestors, sessionId]);
+          const parent = await read(parentId, signal, end, [...ancestors, sessionId], true);
           if (!parent) complete = false;
           else {
             complete &&= parent.complete;
@@ -180,5 +195,10 @@ export function createCodexSessionHistoryReader(environment: NodeJS.ProcessEnv) 
     else cache.delete(key);
     return result;
   };
-  return { read: (sessionId: string, signal: AbortSignal) => read(sessionId, signal) };
+  return {
+    read: (sessionId: string, signal: AbortSignal) => read(sessionId, signal, undefined, [], true),
+    /** Own requests of this session only, excluding inherited parent history for subagent rollup. */
+    readOwn: (sessionId: string, signal: AbortSignal) =>
+      read(sessionId, signal, undefined, [], false),
+  };
 }

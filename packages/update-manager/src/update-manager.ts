@@ -26,6 +26,7 @@ import {
   type NpmDownloadProgress,
   type NpmReleaseTarget,
 } from "./npm-registry.js";
+import { OPERATION_ARTIFACT_FILES } from "./operation-state.js";
 import {
   readStagedUpdate,
   stageArtifact as stageArtifactToDisk,
@@ -481,16 +482,19 @@ export function createBackgroundUpdateManager(
     common: PreparedCommonUpdate,
     installation: BackgroundUpdateInstallation,
     sourceValue: ArtifactSource,
-    fileName: string,
     waitForStaged?: () => Promise<void>,
+    npmFile?: "cli.tgz" | "platform.tgz",
   ): Promise<{ source: ArtifactSource; artifactPath: string }> {
+    const fileName = installation === "npm" ? npmFile : OPERATION_ARTIFACT_FILES[installation];
+    if (!fileName) throw new Error("Missing npm artifact filename");
     const temporaryPath = path.join(common.workDirectory, `.${fileName}.download`);
     const artifactPath = path.join(common.workDirectory, fileName);
     let progress: ReturnType<typeof progressReporter> | undefined;
     try {
       const source = validateArtifact(sourceValue);
       await waitForStaged?.();
-      const reusedSize = await tryReuseStagedArtifact(common, source, temporaryPath);
+      const reusedSize =
+        installation === "npm" ? null : await tryReuseStagedArtifact(common, source, temporaryPath);
       if (reusedSize !== null) {
         await writeStatusSnapshot(
           common.statusPath,
@@ -512,15 +516,16 @@ export function createBackgroundUpdateManager(
       }
       await verifyDownloadedArtifact(source, temporaryPath, result);
       const fallbackPlatform = fallbackPlatformForInstallation(installation);
-      void reportDownload({
-        version: common.version,
-        source,
-        finalUrl: result.finalUrl,
-        ...(fallbackPlatform ? { platform: fallbackPlatform } : {}),
-        distribution: "installer",
-        ...(common.dataDirectory ? { dataDirectory: common.dataDirectory } : {}),
-        ...(dependencies.environment ? { environment: dependencies.environment } : {}),
-      }).catch(() => undefined);
+      if (installation !== "npm")
+        void reportDownload({
+          version: common.version,
+          source,
+          finalUrl: result.finalUrl,
+          ...(fallbackPlatform ? { platform: fallbackPlatform } : {}),
+          distribution: "installer",
+          ...(common.dataDirectory ? { dataDirectory: common.dataDirectory } : {}),
+          ...(dependencies.environment ? { environment: dependencies.environment } : {}),
+        }).catch(() => undefined);
       await rename(temporaryPath, artifactPath);
       return { source, artifactPath };
     } catch (error) {
@@ -586,11 +591,18 @@ export function createBackgroundUpdateManager(
           !options.artifacts && resolveNpmConfig ? await resolveNpmConfig(target) : undefined;
         const artifacts = options.artifacts
           ? {
-              cli: await prepareArtifact(common, "npm", options.artifacts.cli, "cli.tgz"),
+              cli: await prepareArtifact(
+                common,
+                "npm",
+                options.artifacts.cli,
+                undefined,
+                "cli.tgz",
+              ),
               platform: await prepareArtifact(
                 common,
                 "npm",
                 options.artifacts.platform,
+                undefined,
                 "platform.tgz",
               ),
             }
@@ -654,7 +666,6 @@ export function createBackgroundUpdateManager(
         common,
         "windows-installer",
         options.artifact,
-        "update.exe",
         options.waitForStaged,
       );
       return finalize(
@@ -680,7 +691,6 @@ export function createBackgroundUpdateManager(
         common,
         "macos-dmg",
         options.artifact,
-        "update.dmg",
         options.waitForStaged,
       );
       return finalize(
@@ -705,7 +715,6 @@ export function createBackgroundUpdateManager(
         common,
         "linux-archive",
         options.artifact,
-        "update.tar.gz",
         options.waitForStaged,
       );
       return finalize(

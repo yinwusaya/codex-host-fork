@@ -7,6 +7,7 @@ import type { HostObservable, PropsLocale, PropsRuntime } from "@deepseek-ai/dsh
 import type { SidebarGroupMemberExpand } from "@deepseek-ai/dsh-client-ui-workspace/client";
 import {
   IconChevronDownOutlineRegular,
+  IconCopyOutlineRegular,
   IconEditOutlineRegular,
   IconEllipsisOutlineRegular,
   IconPinFillRegular,
@@ -24,7 +25,12 @@ import {
 } from "@codexhost/shared-contracts/remote-peers";
 import type { GroupRoom } from "@codexhost/shared-contracts";
 import type { GroupStore } from "./store.ts";
-import { deriveRoomActivity, formatGroupRelativeTime, roomRemoteHostSummaries } from "./derive.ts";
+import {
+  canCopyGroupConfiguration,
+  deriveRoomActivity,
+  formatGroupRelativeTime,
+  roomRemoteHostSummaries,
+} from "./derive.ts";
 import { GroupAvatarStack } from "./GroupAvatarStack.tsx";
 import css from "./GroupSidebar.module.css";
 
@@ -179,12 +185,7 @@ export const GroupSidebarRowView = memo(function GroupSidebarRowView({
       data-group-room-id={room.roomId}
       aria-selected={selected}
       aria-expanded={canExpand ? expanded : undefined}
-      className={clsx(
-        css.row,
-        selected && css.selected,
-        menuOpen && css.menuOpen,
-        expanded && css.expanded,
-      )}
+      className={clsx(css.row, selected && css.selected, menuOpen && css.menuOpen)}
       onClick={openRoom}
       onContextMenu={(event) => {
         event.preventDefault();
@@ -234,7 +235,12 @@ export const GroupSidebarRowView = memo(function GroupSidebarRowView({
       }}
     >
       <span className={css.avatarSlot} title={remoteGlobe?.label}>
-        <GroupAvatarStack members={room.members} avatar={room.avatar} size="xs" />
+        <GroupAvatarStack
+          members={room.members}
+          avatar={room.avatar}
+          hostId={room.remote?.hostId}
+          size="xs"
+        />
         {remoteGlobe !== null && (
           <span
             className={css.remoteHostGlobe}
@@ -273,42 +279,42 @@ export const GroupSidebarRowView = memo(function GroupSidebarRowView({
           event.stopPropagation();
         }}
       >
-        {canExpand && (
-          <button
-            type="button"
-            className={css.expandTrigger}
-            data-group-expand={room.roomId}
-            data-thread-icon-toggle=""
-            tabIndex={memberExpand.roving ? -1 : 0}
-            aria-label={t(expanded ? "row.hideMembers" : "row.showMembers", {
-              title: room.title,
-            })}
-            aria-expanded={expanded}
-            onClick={toggleExpand}
+        {statusIndicator !== null ? (
+          <span
+            className={clsx(css.metaCluster, css.statusCluster)}
+            data-group-status={statusIndicator.state}
+            title={statusIndicator.label}
+            aria-label={statusIndicator.label}
           >
-            <IconChevronDownOutlineRegular
-              size={12}
-              className={clsx(css.expandChevron, !expanded && css.expandChevronCollapsed)}
+            <StateDot
+              state={statusIndicator.state}
+              size={statusIndicator.state === "ongoing" ? 16 : undefined}
             />
-          </button>
+          </span>
+        ) : (
+          <span className={css.metaCluster}>
+            <span className={css.memberCount}>{timeText ?? String(activity.activeCount)}</span>
+          </span>
         )}
-        <span className={css.trailingSlot}>
-          {statusIndicator !== null ? (
-            <span
-              className={clsx(css.metaCluster, css.statusCluster)}
-              data-group-status={statusIndicator.state}
-              title={statusIndicator.label}
-              aria-label={statusIndicator.label}
+        <span className={css.rowActions} data-row-actions="">
+          {canExpand && (
+            <button
+              type="button"
+              className={css.expandTrigger}
+              data-group-expand={room.roomId}
+              data-thread-icon-toggle=""
+              tabIndex={memberExpand.roving ? -1 : 0}
+              aria-label={t(expanded ? "row.hideMembers" : "row.showMembers", {
+                title: room.title,
+              })}
+              aria-expanded={expanded}
+              onClick={toggleExpand}
             >
-              <StateDot
-                state={statusIndicator.state}
-                size={statusIndicator.state === "ongoing" ? 16 : undefined}
+              <IconChevronDownOutlineRegular
+                size={12}
+                className={clsx(css.expandChevron, !expanded && css.expandChevronCollapsed)}
               />
-            </span>
-          ) : (
-            <span className={css.metaCluster}>
-              <span className={css.memberCount}>{timeText ?? String(activity.activeCount)}</span>
-            </span>
+            </button>
           )}
           <Menu
             open={menuOpen}
@@ -348,6 +354,17 @@ export const GroupSidebarRowView = memo(function GroupSidebarRowView({
             >
               {t("row.rename")}
             </MenuItemButton>
+            {canCopyGroupConfiguration(room) && (
+              <MenuItemButton
+                icon={<IconCopyOutlineRegular size={14} />}
+                onSelect={() => {
+                  setMenuOpen(false);
+                  groupStore.openCreateModal(room);
+                }}
+              >
+                {t("row.copyConfiguration")}
+              </MenuItemButton>
+            )}
             <MenuItemButton
               separatorBefore
               danger
