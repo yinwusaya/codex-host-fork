@@ -186,27 +186,40 @@ jobs:
         if: runner.os != 'Linux'
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           node --input-type=module <<'JS'
           import { execFileSync } from "node:child_process";
-          import { mkdirSync, copyFileSync } from "node:fs";
-          import { electronRuntimeTag, loadElectronRuntimeConfig, requireElectronRuntimeTarget,
+          import { mkdirSync, copyFileSync, statSync } from "node:fs";
+          import { buildElectronRuntimeMirrors, loadElectronRuntimeConfig, requireElectronRuntimeTarget,
             verifyElectronRuntimeArchive } from "./scripts/release/electron-runtime.mjs";
           const config = loadElectronRuntimeConfig();
           const target = requireElectronRuntimeTarget(process.env.TARGET, config);
-          const tag = electronRuntimeTag(config.runtimeVersion, { config });
           const manifestPath = `desktop-shell-runtime-${target.key}.json`;
           const archivePath = target.assetName;
-          execFileSync("gh", ["release", "download", tag, "--repo", config.githubRepo,
-            "--pattern", archivePath, "--pattern", manifestPath], { stdio: "inherit" });
+          for (const assetName of [manifestPath, archivePath]) {
+            const { github } = buildElectronRuntimeMirrors({ runtimeVersion: config.runtimeVersion, assetName, config });
+            console.log("Downloading", assetName);
+            execFileSync("curl", ["--fail", "--location", "--silent", "--show-error", "--retry", "3",
+              "--retry-all-errors", "--connect-timeout", "15", "--max-time", "300", "--output", assetName, github],
+              { stdio: "inherit" });
+          }
+          console.log("Verifying pinned runtime", target.key);
           await verifyElectronRuntimeArchive({ manifestPath, archivePath, targetOrKey: target.key, requirePinned: true });
           const dir = "build/electron-runtime";
           mkdirSync(dir, { recursive: true });
           copyFileSync(manifestPath, dir + "/desktop-shell-runtime.json");
-          execFileSync("tar", ["-xf", archivePath, "-C", dir], { stdio: "inherit" });
+          console.log("Extracting", archivePath);
+          if (target.archiveFormat === "zip") {
+            execFileSync(process.platform === "win32" ? "python" : "python3",
+              ["-m", "zipfile", "-e", archivePath, dir], { stdio: "inherit" });
+          } else {
+            execFileSync("tar", ["-xzf", archivePath, "-C", dir], { stdio: "inherit" });
+          }
+          const executable = dir + "/" + target.executableRelativePath;
+          if (!statSync(executable).isFile()) throw new Error("Missing Electron executable: " + executable);
+          console.log("Verified", executable);
           JS
 
       - name: Build TypeScript prerequisites

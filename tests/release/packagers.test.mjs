@@ -282,6 +282,14 @@ describe("platform packagers", () => {
     expect(workflow).toContain("codexhost-*.tar.gz");
     expect(workflow).not.toContain("codexhost-*.msi");
     expect(workflow).toContain("npm run release:npm --");
+    const runtimeStep = workflow.slice(
+      workflow.indexOf("Fetch and verify pinned Electron runtime"),
+      workflow.indexOf("Build TypeScript prerequisites"),
+    );
+    expect(runtimeStep).toContain("requirePinned: true");
+    expect(runtimeStep).toContain('target.archiveFormat === "zip"');
+    expect(runtimeStep).toContain('["-m", "zipfile", "-e", archivePath, dir]');
+    expect(runtimeStep).toContain("target.executableRelativePath");
     expect(workflow).toContain("Build npm package from installer outputs");
     expect(workflow).toContain("Build and smoke-test Linux npm package");
     const linuxPackageStep = workflow.slice(
