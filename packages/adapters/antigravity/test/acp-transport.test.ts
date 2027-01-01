@@ -291,12 +291,17 @@ describe("native ACP stdio transport", () => {
     await value.close();
     expect(onFault).toHaveBeenCalledOnce();
   });
-  it("uses SIGTERM when closing stdin does not stop the child", async () => {
+  it("terminates a child that ignores stdin closure", async () => {
     const value = transport("wait-term");
     await open(value);
     const child = fixture.children.at(-1);
     await value.close();
-    expect(child?.signalCode).toBe("SIGTERM");
+    if (process.platform === "win32") {
+      expect(child?.exitCode).toEqual(expect.any(Number));
+      expect(child?.exitCode).not.toBe(0);
+    } else {
+      expect(child?.signalCode).toBe("SIGTERM");
+    }
   });
   it.skipIf(process.platform === "win32")(
     "spawns in an isolated POSIX process group and reaps orphan grandchildren on both hang and stdin EOF",

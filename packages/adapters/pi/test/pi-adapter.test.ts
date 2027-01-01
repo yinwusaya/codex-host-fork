@@ -1638,7 +1638,7 @@ describe("Pi HarnessAdapter Session", () => {
         const selected = vi.mocked(dependencies.createTransport).mock.calls[0]?.[0]?.cwd;
         expect(selected).toEqual(expect.any(String));
         expect(selected).not.toBe(dataRoot);
-        expect(path.dirname(selected as string)).toBe(await realpath(dataRoot));
+        expect(await realpath(path.dirname(selected as string))).toBe(await realpath(dataRoot));
         await expect(Promise.all([first, second])).resolves.toEqual([
           expect.objectContaining({ status: "ready" }),
           expect.objectContaining({ status: "ready" }),
