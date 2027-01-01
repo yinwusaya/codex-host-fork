@@ -110,6 +110,7 @@ describe("official process ownership", () => {
   });
 
   it("escalates only after each preceding grace period expires", async () => {
+    Object.defineProperty(globalThis.process, "platform", { value: "linux", configurable: true });
     vi.useFakeTimers();
     const child = new FakeProcess();
     child.kill.mockImplementation((signal) => {
@@ -128,6 +129,7 @@ describe("official process ownership", () => {
   });
 
   it("rejects unconfirmed termination and can observe a late real exit", async () => {
+    Object.defineProperty(globalThis.process, "platform", { value: "linux", configurable: true });
     vi.useFakeTimers();
     const child = new FakeProcess();
     const process = lifecycle(child);
@@ -143,6 +145,7 @@ describe("official process ownership", () => {
   });
 
   it("does not treat a thrown kill failure as confirmed termination", async () => {
+    Object.defineProperty(globalThis.process, "platform", { value: "linux", configurable: true });
     vi.useFakeTimers();
     const child = new FakeProcess();
     child.kill.mockImplementation(() => {

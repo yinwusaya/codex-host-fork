@@ -40,6 +40,9 @@ describe("identified npm installation", () => {
   it("removes a superseded package before installing its successor and allows postinstall scripts", async () => {
     vi.stubGlobal("process", { ...process, platform: "linux" });
     const prefix = path.resolve("legacy-prefix");
+    const displayPrefix = /^[A-Za-z0-9@._/:=+-]+$/u.test(prefix)
+      ? prefix
+      : `'${prefix.replace(/'/gu, "'\\''")}'`;
     const directory = path.join(prefix, "lib", "node_modules", "opencode-ai");
     files({
       [path.join(directory, "package.json")]: JSON.stringify({
@@ -57,7 +60,7 @@ describe("identified npm installation", () => {
     );
     await expect(installation?.latest()).resolves.toBe("2.4.1");
     expect(installation?.manualUpdateCommand).toBe(
-      `npm uninstall -g --prefix ${prefix} opencode-ai && npm install -g --prefix ${prefix} @opencode/cli@latest`,
+      `npm uninstall -g --prefix ${displayPrefix} opencode-ai && npm install -g --prefix ${displayPrefix} @opencode/cli@latest`,
     );
     expect(mocks.fetch).toHaveBeenCalledWith("https://registry.npmjs.org/%40opencode%2Fcli/latest");
     await installation?.update("2.4.1");
@@ -140,6 +143,9 @@ describe("identified npm installation", () => {
   it("targets the executable's prefix even when npm comes from a different prefix", async () => {
     vi.stubGlobal("process", { ...process, platform: "linux" });
     const prefix = path.resolve("chosen-prefix");
+    const displayPrefix = /^[A-Za-z0-9@._/:=+-]+$/u.test(prefix)
+      ? prefix
+      : `'${prefix.replace(/'/gu, "'\\''")}'`;
     const directory = path.join(prefix, "lib", "node_modules", "@deepseek-ai", "dsh");
     files({
       [path.join(directory, "package.json")]: JSON.stringify({
@@ -155,7 +161,7 @@ describe("identified npm installation", () => {
     expect(installation?.prefix).toBe(prefix);
     expect(installation?.canUpdate).toBe(true);
     expect(installation?.manualUpdateCommand).toBe(
-      `npm install -g --prefix ${prefix} @deepseek-ai/dsh@latest`,
+      `npm install -g --prefix ${displayPrefix} @deepseek-ai/dsh@latest`,
     );
     await installation?.update("0.2.0-rc.3");
     expect(mocks.run).toHaveBeenCalledWith(
@@ -164,7 +170,7 @@ describe("identified npm installation", () => {
       expect.any(Object),
       1_800_000,
       undefined,
-      { displayCommand: `npm install -g --prefix ${prefix} @deepseek-ai/dsh@latest` },
+      { displayCommand: `npm install -g --prefix ${displayPrefix} @deepseek-ai/dsh@latest` },
     );
   });
 

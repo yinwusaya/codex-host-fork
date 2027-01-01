@@ -490,26 +490,15 @@ describe("scripts/release/sync-r2.mjs", () => {
 describe("R2 release workflow retention wiring", () => {
   const repoRoot = path.resolve(import.meta.dirname, "../..");
 
-  it("retains newest 2 full releases and 3 relay-v2 builds in release-packages.yml", async () => {
+  it("keeps fork releases and relay builds out of upstream R2 storage", async () => {
     const workflow = await readFile(
       path.join(repoRoot, ".github/workflows/release-packages.yml"),
       "utf8",
     );
-    const parsed = parseYaml(workflow);
-
-    const releaseR2Job = parsed.jobs["sync-release-r2"];
-    const releaseR2Step = releaseR2Job.steps.find(
-      (step) => step.name === "Sync release assets and manifest to Cloudflare R2",
-    );
-    expect(releaseR2Step.run).toContain("node scripts/release/sync-r2.mjs");
-    expect(releaseR2Step.run).toContain("--keep 2");
-
-    const relayR2Job = parsed.jobs["sync-relay-v2-r2"];
-    const relayR2Step = relayR2Job.steps.find(
-      (step) => step.name === "Upload Relay v2 binaries and manifest to Cloudflare R2",
-    );
-    expect(relayR2Step.run).toContain("--prune-only");
-    expect(relayR2Step.run).toContain("--prefix relay-v2/");
-    expect(relayR2Step.run).toContain("--keep 3");
+    const { jobs } = parseYaml(workflow);
+    expect(jobs["publish-release"]).toBeDefined();
+    expect(jobs).not.toHaveProperty("sync-release-r2");
+    expect(jobs).not.toHaveProperty("sync-relay-v2-r2");
+    expect(workflow).not.toContain("scripts/release/sync-r2.mjs");
   });
 });

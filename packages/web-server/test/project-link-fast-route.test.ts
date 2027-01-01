@@ -7,6 +7,7 @@ import type { WebAccessState, WebRelayState, WebTailscaleState } from "@codexhos
 
 import { registerAccessTokenRpc } from "../src/access-token-rpc.ts";
 import { AccessTokenStore } from "../src/access-tokens.ts";
+import { LOCAL_CREDENTIAL } from "../src/auth.ts";
 import { createNetworkAccessMonitor } from "../src/network-access.ts";
 import { formatRelayV2AccessUrl, parseRelayV2PeerLink } from "../src/remote-relay-v2/links.ts";
 import { RequestTrust } from "../src/request-trust.ts";
@@ -14,7 +15,7 @@ import { DataDir } from "../src/store.ts";
 import { RpcRegistry } from "../src/transport.ts";
 import type { Workspaces } from "../src/workspaces.ts";
 
-const LOCAL_AUTH = { local: true, release: () => {} };
+const LOCAL_AUTH = { credential: LOCAL_CREDENTIAL, local: true, release: () => {} };
 const TEST_HOST_ID = "abcdefghijklmnopqrstuvwxya";
 const SELF_HOSTED_RELAY_URL = "https://relay.example.com";
 const SELF_HOSTED_ENTRY_URL = "https://app.chost.dev";

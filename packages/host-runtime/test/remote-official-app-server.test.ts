@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { OfficialProcessStopTimeoutError } from "../src/official-process-lifecycle.js";
 
@@ -30,7 +30,15 @@ class StubbornOfficialListenerProcess extends EventEmitter {
   });
 }
 
-afterEach(() => vi.useRealTimers());
+// These synthetic listeners exercise POSIX signals. Never send taskkill a fixture PID.
+const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+beforeEach(() => {
+  Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+});
+afterEach(() => {
+  Object.defineProperty(process, "platform", platform);
+  vi.useRealTimers();
+});
 
 describe("shared remote official app-server", () => {
   it("uses a private sibling socket distinct from the Desktop control socket", () => {

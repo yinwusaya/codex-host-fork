@@ -1227,8 +1227,10 @@ it("reaps initialization that finishes after its HTTP client disconnects", async
     .mockImplementationOnce(async function (this: StdioClientTransport) {
       entered.resolve(undefined);
       await released.promise;
-      await originalStart.call(this);
+      const starting = originalStart.call(this);
+      // The transport clears its PID on close, which may race the spawn notification.
       toolHostPid = this.pid;
+      await starting;
     });
   const url = String((f.config.args as string[])[2]);
   const originalEmit = ServerResponse.prototype.emit;
