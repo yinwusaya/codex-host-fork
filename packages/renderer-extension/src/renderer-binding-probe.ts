@@ -1,3 +1,15 @@
+import {
+  rendererUsageRefreshDelay,
+  canScheduleExternalThreadUsageRefresh,
+  hasExternalThreadUsageEvidence,
+  shouldRetryExternalThreadUsage,
+} from "./renderer-usage-retry.js";
+export {
+  rendererUsageRefreshDelay,
+  canScheduleExternalThreadUsageRefresh,
+  hasExternalThreadUsageEvidence,
+  shouldRetryExternalThreadUsage,
+};
 import { isListedConnectionHost, refreshConnectionHosts } from "./renderer-connection-hosts.js";
 export { isListedConnectionHost, refreshConnectionHosts };
 import {
@@ -35,13 +47,10 @@ import {
   type HarnessPermissionModeScope,
   type HarnessThinkingOptionId,
   type HostThreadId,
-  type AccountBalanceSnapshot,
-  type AccountCreditsSnapshot,
   type AgentRole,
   type ThreadInspection,
   type ThreadRoleSnapshot,
   type ThreadUsageInspection,
-  type ThreadUsageSnapshot,
   type CodexhostError,
 } from "@codexhost/shared-contracts";
 
@@ -49,6 +58,7 @@ import {
   DEFAULT_RENDERER_AGENTS,
   DraftAgentController,
   isPickerAgentSelectable,
+  mergePickerGuidanceAvailability,
   type PickerAgentAvailability,
   type ComposerAgentPhase,
   type ExternalRendererAgent,
@@ -121,6 +131,12 @@ import {
   type RendererAdapterStatus,
 } from "./versioned-renderer-adapter.js";
 import type { RendererModelClient } from "./renderer-model-client.js";
+import {
+  collectHarnessAgentsToInspect,
+  createHarnessRefreshTarget,
+  HarnessRefreshQueue,
+  harnessObservationForAgent,
+} from "./renderer-refresh-queue.js";
 import {
   clearComposerUsage,
   createComposerUsageSubscriptions,
@@ -293,7 +309,7 @@ interface HostHarnessAvailabilityState {
   directoryClient: RendererModelClient | null;
   directoryError?: Error;
   enablement?: HarnessEnablementGetResult;
-  queuedDirectory?: { client: RendererModelClient; promise: Promise<void> };
+  queuedDirectory?: HarnessRefreshQueue;
   changedDirectoryIds: Map<string, symbol>;
   codex: RendererConnectionCodexSnapshot | null;
   codexRequest: Promise<void> | null;
@@ -319,40 +335,6 @@ interface HarnessAvailabilityObservation {
   forcedRefresh: boolean;
   credentialAccess?: "retry";
   isCurrent: () => boolean;
-}
-
-const rendererUsageRefreshDelays = [250, 500, 1000, 2000, 4000, 8000] as const;
-
-/** Desktop-internal environments are not connectable Hosts. */
-export function rendererUsageRefreshDelay(attempt: number): number {
-  const index = Math.max(0, Math.min(Math.trunc(attempt), rendererUsageRefreshDelays.length - 1));
-  return rendererUsageRefreshDelays[index] ?? rendererUsageRefreshDelays[0];
-}
-
-/** A missing snapshot gets one bounded backoff pass, regardless of its shape. */
-export function canScheduleExternalThreadUsageRefresh(attempt: number): boolean {
-  return attempt < rendererUsageRefreshDelays.length;
-}
-
-/** Empty notifications do not restart the bounded retry pass. */
-export function hasExternalThreadUsageEvidence(
-  update: Pick<ThreadUsageInspection, "usage" | "accountCredits" | "accountBalance">,
-): boolean {
-  // Account quota alone must not restart a Thread usage retry pass.
-  return update.usage !== null;
-}
-
-/** Retry quota only when the Host confirms that this source supplies it. */
-export function shouldRetryExternalThreadUsage(
-  accountCreditsSupported: boolean,
-  usage: ThreadUsageSnapshot | null,
-  accountCredits: AccountCreditsSnapshot | null = null,
-  accountBalance: AccountBalanceSnapshot | null = null,
-): boolean {
-  return (
-    usage === null ||
-    (accountCreditsSupported && accountCredits === null && accountBalance === null)
-  );
 }
 
 export function shouldReloadExternalCatalogAfterAvailabilityRefresh(
@@ -1683,16 +1665,11 @@ export function installRendererBindingProbe(
   ): Partial<Record<string, PickerAgentAvailability>> => {
     const availability = composerAvailability(mounted);
     if (!mounted.hostId) return availability;
-    const { errors } = hostHarnessAvailabilityState(mounted.hostId);
     // Selectable is not runnable: submission still needs a confirmed model and permission mode.
-    return {
-      ...availability,
-      ...Object.fromEntries(
-        Object.entries(errors)
-          .filter(([, error]) => error?.code === "credentialAccessRequired")
-          .map(([agent]) => [agent, "credentialAccessRequired" as const]),
-      ),
-    };
+    return mergePickerGuidanceAvailability(
+      availability,
+      hostHarnessAvailabilityState(mounted.hostId).errors,
+    );
   };
   const composerAdapterState = (mounted: MountedComposer): RendererAdapterStatus["state"] => {
     const manager = mounted.hostId
@@ -2597,27 +2574,32 @@ export function installRendererBindingProbe(
         mounted.permissionModeView = { status: "unsupported" };
       }
 
+      const setReadyPermissionModeView = (persist = false): void => {
+        if (!selectedPermissionModeId || !mounted.permissionModeView.catalog) return;
+        if (persist) {
+          controller.setExternalPermissionMode(mounted.composer, agent, selectedPermissionModeId);
+        }
+        mounted.permissionModeView = {
+          status: "ready",
+          catalog: mounted.permissionModeView.catalog,
+          selected: selectedPermissionModeId,
+          ...permissionModeLock,
+        };
+      };
       const selectModelSupported = readyInspection
         ? readyInspection.capabilities.configuration.selectModel
         : true;
       const selectThinkingSupported = readyInspection
         ? readyInspection.capabilities.configuration.selectThinkingOption
         : sessionSupportsThinkingSelection(modelCatalog, mounted.threadConfiguration);
-      if (!selectModelSupported || modelCatalog.models.length === 0) {
+      if (modelCatalog.models.length === 0) {
         mounted.modelView = {
           status: "empty",
           catalog: modelCatalog,
+          modelSelectionSupported: selectModelSupported,
           thinkingSelectionSupported: false,
         };
-        if (selectedPermissionModeId && mounted.permissionModeView.catalog) {
-          controller.setExternalPermissionMode(mounted.composer, agent, selectedPermissionModeId);
-          mounted.permissionModeView = {
-            status: "ready",
-            catalog: mounted.permissionModeView.catalog,
-            selected: selectedPermissionModeId,
-            ...permissionModeLock,
-          };
-        }
+        setReadyPermissionModeView(true);
         return;
       }
       if (current.phase === "locked" && previousModel && !previousModelAvailable) {
@@ -2625,17 +2607,11 @@ export function installRendererBindingProbe(
           status: "error",
           catalog: modelCatalog,
           selected: previousModel,
+          modelSelectionSupported: selectModelSupported,
           thinkingSelectionSupported: selectThinkingSupported,
           error: "Existing Thread Model is absent from the current Catalog",
         };
-        if (selectedPermissionModeId && mounted.permissionModeView.catalog) {
-          mounted.permissionModeView = {
-            status: "ready",
-            catalog: mounted.permissionModeView.catalog,
-            selected: selectedPermissionModeId,
-            ...permissionModeLock,
-          };
-        }
+        setReadyPermissionModeView();
         return;
       }
 
@@ -2644,18 +2620,11 @@ export function installRendererBindingProbe(
         mounted.modelView = {
           status: "error",
           catalog: modelCatalog,
+          modelSelectionSupported: selectModelSupported,
           thinkingSelectionSupported: selectThinkingSupported,
           error: `Role Model '${roleModel.id}' is absent from the current Catalog`,
         };
-        if (selectedPermissionModeId && mounted.permissionModeView.catalog) {
-          controller.setExternalPermissionMode(mounted.composer, agent, selectedPermissionModeId);
-          mounted.permissionModeView = {
-            status: "ready",
-            catalog: mounted.permissionModeView.catalog,
-            selected: selectedPermissionModeId,
-            ...permissionModeLock,
-          };
-        }
+        setReadyPermissionModeView(true);
         return;
       }
       const selected =
@@ -2664,7 +2633,9 @@ export function installRendererBindingProbe(
           ? previousModel
           : (preferredConfiguration?.model ??
             modelCatalog.defaultModel ??
-            (lockedSessionCatalog ? modelCatalog.models[0]?.ref : undefined)));
+            (!selectModelSupported || lockedSessionCatalog
+              ? modelCatalog.models[0]?.ref
+              : undefined)));
       if (!selected) throw new Error("External Harness did not report its default Model");
       const effectiveCatalog =
         current.phase === "locked" && mounted.threadConfiguration
@@ -2724,16 +2695,10 @@ export function installRendererBindingProbe(
         ...(mounted.threadConfiguration?.resolvedModelLabel
           ? { resolvedModelLabel: mounted.threadConfiguration.resolvedModelLabel }
           : {}),
+        modelSelectionSupported: selectModelSupported,
         thinkingSelectionSupported: selectThinkingSupported,
       };
-      if (selectedPermissionModeId && mounted.permissionModeView.catalog) {
-        mounted.permissionModeView = {
-          status: "ready",
-          catalog: mounted.permissionModeView.catalog,
-          selected: selectedPermissionModeId,
-          ...permissionModeLock,
-        };
-      }
+      setReadyPermissionModeView();
     } catch (error) {
       if (!isCurrentModelRequest(mounted, generation)) return;
       const selected = controller.modelForAgent(mounted.composer, agent);
@@ -2745,6 +2710,9 @@ export function installRendererBindingProbe(
         ...(mounted.modelView.catalog ? { catalog: mounted.modelView.catalog } : {}),
         ...(selected ? { selected } : {}),
         ...(selectedThinkingOptionId ? { selectedThinkingOptionId } : {}),
+        ...(mounted.modelView.modelSelectionSupported !== undefined
+          ? { modelSelectionSupported: mounted.modelView.modelSelectionSupported }
+          : {}),
         thinkingSelectionSupported: false,
         error: message,
       };
@@ -3021,6 +2989,9 @@ export function installRendererBindingProbe(
             }
             return;
           }
+          const modelSelectionSupported = readyInspection
+            ? readyInspection.capabilities.configuration.selectModel
+            : candidate.modelView.modelSelectionSupported;
           const thinkingSelectionSupported = readyInspection
             ? readyInspection.capabilities.configuration.selectThinkingOption
             : sessionSupportsThinkingSelection(modelCatalog, candidate.threadConfiguration);
@@ -3042,6 +3013,7 @@ export function installRendererBindingProbe(
             ...(selected ? { selected } : {}),
             ...(selectedThinkingOptionId ? { selectedThinkingOptionId } : {}),
             ...(resolvedModelLabel ? { resolvedModelLabel } : {}),
+            ...(modelSelectionSupported !== undefined ? { modelSelectionSupported } : {}),
             thinkingSelectionSupported,
           };
         } catch {
@@ -3058,6 +3030,7 @@ export function installRendererBindingProbe(
 
   const selectExternalModel = async (mounted: MountedComposer, modelId: string): Promise<void> => {
     if (isHarnessDirectoryUnsupported(mounted.hostId)) return;
+    if (mounted.modelView.modelSelectionSupported === false) return;
     controller.clearPendingSubmission(mounted.composer);
     const current = controller.get(mounted.composer);
     if (current.agent === "codex") return;
@@ -3415,12 +3388,14 @@ export function installRendererBindingProbe(
       return;
     }
     const previousThinking = controller.thinkingOptionForAgent(mounted.composer, agent);
+    const modelSelectionSupported = mounted.modelView.modelSelectionSupported;
     const generation = controller.beginModelRequest(mounted.composer);
     mounted.modelView = {
       status: "selecting",
       catalog,
       selected: model,
       ...(previousThinking ? { selectedThinkingOptionId: previousThinking } : {}),
+      ...(modelSelectionSupported !== undefined ? { modelSelectionSupported } : {}),
       thinkingSelectionSupported: true,
     };
     renderMounted(mounted);
@@ -3513,6 +3488,7 @@ export function installRendererBindingProbe(
         catalog: effectiveCatalog,
         selected: model,
         selectedThinkingOptionId: effectiveThinkingOptionId,
+        ...(modelSelectionSupported !== undefined ? { modelSelectionSupported } : {}),
         thinkingSelectionSupported: true,
       };
     } catch (error) {
@@ -3523,6 +3499,7 @@ export function installRendererBindingProbe(
         catalog,
         selected: model,
         ...(previousThinking ? { selectedThinkingOptionId: previousThinking } : {}),
+        ...(modelSelectionSupported !== undefined ? { modelSelectionSupported } : {}),
         thinkingSelectionSupported: true,
         error: error instanceof Error ? error.message : String(error),
         selectionRejected: "thinking",
@@ -4064,6 +4041,7 @@ export function installRendererBindingProbe(
     force = false,
     credentialAccess?: "retry",
     directoryChanged: boolean | string = false,
+    skipQueue = false,
   ): Promise<void> {
     if (hostId === "durable") return Promise.resolve();
     const state = hostHarnessAvailabilityState(hostId);
@@ -4113,26 +4091,33 @@ export function installRendererBindingProbe(
       return Promise.resolve();
     }
     if (state.directoryClient !== client) state.changedDirectoryIds.clear();
+    const directoryOnly =
+      directoryChanged || (retry && state.directoryError && state.changedDirectoryIds.size > 0);
+    if (!skipQueue && directoryChanged) {
+      const queued = HarnessRefreshQueue.enqueueIfBusy({
+        state,
+        client,
+        canRun: () =>
+          !disposed && state.directoryClient === client && modelClientForHost(hostId) === client,
+        run: () =>
+          refreshHarnessAvailabilityForHost(
+            hostId,
+            refresh,
+            false,
+            force,
+            credentialAccess,
+            directoryChanged,
+            true,
+          ),
+      });
+      if (queued) return queued;
+    }
     if (typeof directoryChanged === "string") {
       state.changedDirectoryIds.set(directoryChanged, Symbol());
     }
-    const directoryOnly =
-      directoryChanged || (retry && state.directoryError && state.changedDirectoryIds.size > 0);
-    if (directoryChanged && state.request?.client === client) {
-      if (state.queuedDirectory?.client === client) return state.queuedDirectory.promise;
-      const promise = state.request.promise
-        .catch(() => undefined)
-        .then(() => {
-          if (state.queuedDirectory?.promise === promise) delete state.queuedDirectory;
-          if (disposed || state.directoryClient !== client || modelClientForHost(hostId) !== client)
-            return;
-          return refreshHarnessAvailabilityForHost(hostId, false, false, true, undefined, true);
-        });
-      state.queuedDirectory = { client, promise };
-      return promise;
-    }
     // A credential retry must reach the Adapter; an observation started without it cannot stand in.
     if (
+      !skipQueue &&
       state.request?.client === client &&
       (!force || state.request.force) &&
       (!credentialAccess || state.request.credentialAccess === credentialAccess)
@@ -4164,6 +4149,7 @@ export function installRendererBindingProbe(
     const generation = ++state.requestGeneration;
     const promise = (async () => {
       let changedDirectoryIds: Map<string, symbol> | undefined;
+      const hadDirectoryError = state.directoryError !== undefined;
       const codexTask =
         !directoryOnly || !state.codex || state.codex.availability === "checking"
           ? refreshCodexForHost(hostId, refresh || (force && !directoryOnly))
@@ -4260,23 +4246,25 @@ export function installRendererBindingProbe(
           return;
         }
       }
-      const agentsToInspect = new Set(
-        force || directoryOnly
-          ? (state.plugins ?? [])
-              .filter(({ id }) => !directoryOnly || state.availability[id] === "checking")
-              .map(({ id }) => id)
-          : passiveHarnessAvailabilityAgents(state.availability, state.errors),
-      );
-      for (const { id } of state.plugins ?? []) {
-        if (changedDirectoryIds?.has(id)) agentsToInspect.add(id);
-      }
+      const agentsToInspect = collectHarnessAgentsToInspect({
+        plugins: state.plugins,
+        directoryChanged,
+        force,
+        directoryOnly: Boolean(directoryOnly),
+        availability: state.availability,
+        changedDirectoryIds,
+        recoveredDirectoryError: hadDirectoryError,
+        passiveAgents: passiveHarnessAvailabilityAgents(state.availability, state.errors),
+      });
       await Promise.all([
         codexTask,
         ...[...agentsToInspect].map((agent) =>
           observeHarnessAvailability(state, hostId, client, agent, {
-            refresh,
-            forcedRefresh: refresh && force,
-            ...(credentialAccess ? { credentialAccess } : {}),
+            ...harnessObservationForAgent(directoryChanged, agent, {
+              refresh,
+              force,
+              credentialAccess,
+            }),
             isCurrent: () => generation === state.requestGeneration,
           }),
         ),
@@ -4444,7 +4432,11 @@ export function installRendererBindingProbe(
       [...hostIds].map((hostId) => refreshHarnessAvailabilityForHost(hostId, refresh)),
     );
   };
-
+  const refreshHarnessAvailabilityByAgent = createHarnessRefreshTarget({
+    refreshConnectionHosts,
+    refreshHarnessAvailabilityForHost,
+    pendingHost: (target) => hostHarnessAvailabilityState(target).request?.promise,
+  });
   connectionDiagnostics = {
     snapshot(): RendererConnectionSnapshot {
       for (const hostId of modelControl?.knownHostIds?.() ?? []) {
@@ -4494,7 +4486,11 @@ export function installRendererBindingProbe(
         }),
       };
     },
-    refresh(hostId?: string, credentialAccess?: "retry"): Promise<void> {
+    refresh(hostId?: string, credentialAccess?: "retry", agentId?: string): Promise<void> {
+      if (agentId !== undefined) {
+        const targetHost = hostId ?? activeAvailabilityHostId ?? "local";
+        return refreshHarnessAvailabilityByAgent(targetHost, agentId, credentialAccess);
+      }
       if (hostId !== undefined) {
         if (hostId === "durable") return Promise.resolve();
         return refreshConnectionHosts(
@@ -4511,6 +4507,17 @@ export function installRendererBindingProbe(
         credentialAccess
           ? (target) => hostHarnessAvailabilityState(target).request?.promise
           : undefined,
+      );
+    },
+    refreshHarness(
+      hostId: string | undefined,
+      agent: string,
+      credentialAccess?: "retry",
+    ): Promise<void> {
+      return refreshHarnessAvailabilityByAgent(
+        hostId ?? activeAvailabilityHostId ?? "local",
+        agent,
+        credentialAccess,
       );
     },
     async setHarnessEnabled(hostId, agent, enabled) {

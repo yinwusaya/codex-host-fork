@@ -15,6 +15,13 @@ import {
   type GroupRoom,
   type ResponseAnnotation,
 } from "@codexhost/shared-contracts";
+import {
+  buildGroupUnreadFile,
+  UNDELIVERED_NOTE_MAX_BYTES,
+  UNREAD_FILE_NOTE_MAX_BYTES,
+  undeliveredUnreadNote,
+  type GroupUnreadFile,
+} from "./group-unread-file.js";
 import { formatGroupUiCardsRule } from "./ui-cards-prompt.js";
 
 export interface GroupMemberActivity {
@@ -32,8 +39,10 @@ export interface PackGroupContextOptions {
   readonly includeMemory?: boolean | undefined;
   readonly forceRules?: boolean | undefined;
   readonly activities?: readonly GroupMemberActivity[] | undefined;
+  readonly failureAlert?: { handle: string; triggerSeq: number; noticeSeq: number } | undefined;
   readonly supersededBySelfSeq?: number | undefined;
   readonly sidebarBrowserPrompt?: string | undefined;
+  readonly artifactsPrompt?: string | undefined;
 }
 
 const bytes = (text: string) => Buffer.byteLength(text, "utf8");
@@ -48,10 +57,7 @@ const attribute = (name: string, value: string) =>
   ` ${name}="${escape(value).replace(/\r|\n|\t/gu, (c) => `&#${c.charCodeAt(0)};`)}"`;
 const suffix = "</messages>\n</codexhost_group>";
 
-function omission(room: GroupRoom, seq: number | string, remoteMember = false): string {
-  if (remoteMember) {
-    return `<![CDATA[Earlier messages (seq 1..${seq}) omitted from this wake.]]>\n`;
-  }
+function omission(room: GroupRoom, seq: number | string): string {
   return `<![CDATA[Earlier messages (seq 1..${seq}) omitted; run "$CODEXHOST_CLI_PATH" group read ${room.roomId} --from 1 --to ${seq} --format text to inspect.]]>\n`;
 }
 
@@ -161,6 +167,7 @@ function rulesBlock(
   },
   includeOptionalHints = true,
   sidebarBrowserPrompt?: string | undefined,
+  artifactsPrompt?: string | undefined,
 ): string {
   const leaderRule = leaderRuleSentence(room, self, includeOptionalHints);
   if (self.hostId !== undefined) {
@@ -174,6 +181,7 @@ function rulesBlock(
     );
   }
   const browserRule = sidebarBrowserPrompt?.trim() ? `${sidebarBrowserPrompt.trim()} ` : "";
+  const artifactsRule = artifactsPrompt?.trim() ? `${artifactsPrompt.trim()} ` : "";
   return (
     `Public group chat: reply directly to the group. Write plain @Name (no backticks) ONLY when they must act next; drop @ when quoting, thanking, or reporting. ` +
     `Eligible teammates you @mention in one message can run in parallel (subject to busy queueing, blocked state, and the relay budget). For ordered steps, only @mention who acts now. Use @!Name for urgent same-turn corrections. ` +
@@ -184,6 +192,7 @@ function rulesBlock(
     `Shared room memory: run "$CODEXHOST_CLI_PATH" group memory read|update ${room.roomId} to sync durable decisions, goals, or handoff state across all harnesses (keep concise). ` +
     `${formatGroupUiCardsRule()} ` +
     `${browserRule}` +
+    `${artifactsRule}` +
     `For recurring checks or background monitoring, use a non-blocking/daemon schedule and finish this turn so new group messages stay unblocked; background wake replies automatically post back to this group (output only ${GROUP_NO_REPLY_MARKER} to stay silent, or use "$CODEXHOST_CLI_PATH" group post ${room.roomId} --message "..." for mid-turn updates or targeting a specific room).\n`
   );
 }
@@ -253,10 +262,11 @@ function header(
   activities?: readonly GroupMemberActivity[],
   includeOptionalHints = true,
   sidebarBrowserPrompt?: string | undefined,
+  artifactsPrompt?: string | undefined,
 ): string {
   let result = `<codexhost_group${attribute("room", room.title)}${attribute("you", self.displayName)}>\n`;
   if (includeRules) {
-    result += rulesBlock(room, self, includeOptionalHints, sidebarBrowserPrompt);
+    result += rulesBlock(room, self, includeOptionalHints, sidebarBrowserPrompt, artifactsPrompt);
   }
   result += activityBlock(room, self.memberId, activities);
   if (!includeRoster) return result;
@@ -342,6 +352,11 @@ function perMessageTruncationSuffix(
 function formatAttachmentLines(message: GroupMessage): string[] {
   const lines: string[] = [];
   for (const attachment of message.attachments ?? []) {
+    // The actual images travel separately. Do not put the room Host's cache path in replies.
+    if (message.senderType === "agent" && attachment.kind === "image") {
+      lines.push(`[image: ${attachment.name}]`);
+      continue;
+    }
     lines.push(
       attachment.kind === "image"
         ? `[image: ${attachment.name} path="${attachment.path}"]`
@@ -894,7 +909,10 @@ export function packGroupContextWithImages(
   memoryDelivered: boolean;
   packedMessageCount: number;
   unreadMessageCount: number;
+  latestPublicSeq: number | undefined;
   hasPrivateMessages: boolean;
+  /** Remote members cannot read the room back, so the Host sends what this wake leaves out. */
+  unreadFile: GroupUnreadFile | undefined;
 } {
   const isRemoteMember = member.hostId !== undefined;
   const isFirstWake = member.lastRosterVersion === 0;
@@ -911,8 +929,14 @@ export function packGroupContextWithImages(
       isGroupMessageVisibleToMember(msg, member.memberId),
   );
   const hasPrivateMessages = unread.some((msg) => msg.visibleToMemberIds !== undefined);
+  const alert = options?.failureAlert;
+  const failureNote = alert
+    ? `<msg from="system" sender_type="system" seq="${alert.noticeSeq}">${escape(alert.handle)} failed to reply to message #${alert.triggerSeq}. Check what was already done before coordinating next steps. Do not replay the task automatically.</msg>\n`
+    : "";
   const envelopeOverhead = bytes("<messages>\n") + bytes(suffix);
-  const omissionOverhead = bytes(omission(room, Number.MAX_SAFE_INTEGER, isRemoteMember));
+  const omissionOverhead = isRemoteMember
+    ? UNDELIVERED_NOTE_MAX_BYTES
+    : bytes(omission(room, Number.MAX_SAFE_INTEGER));
   const rawPrivateNote = hasPrivateMessages ? PRIVATE_WHISPER_NOTE : "";
   const rawSupersededNote =
     options?.supersededBySelfSeq !== undefined
@@ -920,6 +944,7 @@ export function packGroupContextWithImages(
       : "";
   const prefixFits = (candidate: string, extra = "") =>
     bytes(candidate) +
+      bytes(failureNote) +
       bytes(extra) +
       envelopeOverhead +
       omissionOverhead +
@@ -929,10 +954,16 @@ export function packGroupContextWithImages(
   // the privacy note for private messages outranks optional hints.
   const basePrefixCandidates: string[] = [];
   const browserPromptChoices =
-    isFirstWake && !isRemoteMember && options?.sidebarBrowserPrompt
-      ? [options.sidebarBrowserPrompt, undefined]
-      : [undefined];
-  for (const browserPrompt of browserPromptChoices) {
+    isFirstWake && !isRemoteMember && (options?.sidebarBrowserPrompt || options?.artifactsPrompt)
+      ? [
+          {
+            browser: options.sidebarBrowserPrompt,
+            artifacts: options.artifactsPrompt,
+          },
+          { browser: undefined, artifacts: undefined },
+        ]
+      : [{ browser: undefined, artifacts: undefined }];
+  for (const extraPrompt of browserPromptChoices) {
     for (const includeOptionalHints of [true, false]) {
       if (options?.activities?.length) {
         basePrefixCandidates.push(
@@ -943,7 +974,8 @@ export function packGroupContextWithImages(
             rosterChanged,
             options.activities,
             includeOptionalHints,
-            browserPrompt,
+            extraPrompt.browser,
+            extraPrompt.artifacts,
           ),
         );
       }
@@ -955,7 +987,8 @@ export function packGroupContextWithImages(
           rosterChanged,
           undefined,
           includeOptionalHints,
-          browserPrompt,
+          extraPrompt.browser,
+          extraPrompt.artifacts,
         ),
       );
     }
@@ -992,10 +1025,11 @@ export function packGroupContextWithImages(
     0,
     GROUP_CONTEXT_MAX_BYTES -
       bytes(basePrefix) -
+      bytes(failureNote) -
       bytes(supersededNote) -
       bytes(privateNote) -
       envelopeOverhead -
-      omissionOverhead -
+      (isRemoteMember ? UNREAD_FILE_NOTE_MAX_BYTES : omissionOverhead) -
       MIN_MESSAGES_BUDGET_BYTES,
   );
   const memorySection = memoryBlock(
@@ -1011,26 +1045,47 @@ export function packGroupContextWithImages(
     (options.memory.content.trim().length > 0 || options.memory.version > 0);
   const memoryDelivered = !memoryExpected || memorySection.length > 0;
   const prefix = `${basePrefix}${memorySection}${supersededNote}${privateNote}`;
-  const available = GROUP_CONTEXT_MAX_BYTES - bytes(prefix) - envelopeOverhead;
+  const available = GROUP_CONTEXT_MAX_BYTES - bytes(prefix) - bytes(failureNote) - envelopeOverhead;
   const packed: string[] = [];
   const packedMessages: GroupMessage[] = [];
+  const shortened: GroupMessage[] = [];
   let remaining = available;
+  if (isRemoteMember) {
+    let total = 0;
+    const complete = unread.every((msg) => {
+      const { serialized, truncated } = serializeUnreadMessage(room, msg, member.memberId, true);
+      total += bytes(serialized);
+      return !truncated && total <= available;
+    });
+    // Reserve one note for the whole batch. A near-full roster may leave room only for the short one.
+    if (!complete) {
+      remaining -= Math.min(
+        UNREAD_FILE_NOTE_MAX_BYTES,
+        Math.max(omissionOverhead, available - MIN_MESSAGES_BUDGET_BYTES),
+      );
+    }
+  }
+  const omissionBytes = (seq: number) => (isRemoteMember ? 0 : bytes(omission(room, seq)));
   let omittedThrough = 0;
   for (let index = unread.length - 1; index >= 0; index--) {
     const msg = unread[index]!;
-    const { serialized } = serializeUnreadMessage(room, msg, member.memberId, isRemoteMember);
-    const needed =
-      bytes(serialized) +
-      (index > 0 ? bytes(omission(room, unread[index - 1]!.seq, isRemoteMember)) : 0);
+    const { serialized, truncated } = serializeUnreadMessage(
+      room,
+      msg,
+      member.memberId,
+      isRemoteMember,
+    );
+    const needed = bytes(serialized) + (index > 0 ? omissionBytes(unread[index - 1]!.seq) : 0);
     if (needed <= remaining) {
       packed.push(serialized);
       packedMessages.push(msg);
+      if (truncated) shortened.unshift(msg);
       remaining -= bytes(serialized);
       continue;
     }
     omittedThrough = msg.seq;
     if (!packed.length) {
-      const fallbackBudget = remaining - bytes(omission(room, msg.seq, isRemoteMember));
+      const fallbackBudget = remaining - omissionBytes(msg.seq);
       const fallbackFitted = serializeMessageWithinBudget(
         room,
         msg,
@@ -1041,11 +1096,22 @@ export function packGroupContextWithImages(
       if (fallbackFitted !== null) {
         packed.push(fallbackFitted.serialized);
         packedMessages.push(msg);
+        if (fallbackFitted.truncated) shortened.unshift(msg);
       }
     }
     break;
   }
-  const context = `${prefix}${omittedThrough ? omission(room, omittedThrough, isRemoteMember) : ""}<messages>\n${packed.reverse().join("")}${suffix}`;
+  const packedText = packed.reverse().join("");
+  const compose = (note: string) =>
+    `${prefix}${note}<messages>\n${failureNote}${packedText}${suffix}`;
+  const gap = { omitted: unread.slice(0, unread.length - packedMessages.length), shortened };
+  const context = compose(
+    isRemoteMember
+      ? undeliveredUnreadNote(gap)
+      : omittedThrough
+        ? omission(room, omittedThrough)
+        : "",
+  );
   if (bytes(context) > GROUP_CONTEXT_MAX_BYTES)
     throw new Error("Group roster exceeds the context budget");
 
@@ -1068,7 +1134,16 @@ export function packGroupContextWithImages(
     memoryDelivered,
     packedMessageCount: packedMessages.length,
     unreadMessageCount: unread.length,
+    latestPublicSeq: hasPrivateMessages ? undefined : packedMessages[0]?.seq,
     hasPrivateMessages,
+    unreadFile: isRemoteMember
+      ? buildGroupUnreadFile(
+          gap,
+          (msg, maxBytes) =>
+            serializeMessageWithinBudget(room, msg, maxBytes, member.memberId, true),
+          compose,
+        )
+      : undefined,
   };
 }
 

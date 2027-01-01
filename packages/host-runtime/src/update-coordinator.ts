@@ -313,8 +313,11 @@ export function createHostUpdateCoordinator(
     readWaitableCount: currentWaitableTaskCount,
     isBusySync: () => activeStaging !== null,
     isBusyAsync: isUpdateOperationBusy,
-    onTrigger: async ({ autoResume }) => {
-      await coordinator.start({ autoResume });
+    onTrigger: async ({ autoResume, restartTarget }) => {
+      await coordinator.start({
+        autoResume,
+        ...(restartTarget !== undefined ? { restartTarget } : {}),
+      });
     },
     ...(options.diagnose ? { onTriggerError: options.diagnose } : {}),
     ...(options.onActiveWorkChanged
@@ -1296,12 +1299,17 @@ export function createHostUpdateCoordinator(
           currentStatusPath = info.statusPath;
           resolvePrepared(info);
         };
+        const restartTargetOverride =
+          startOptions?.restartTarget !== undefined
+            ? { restartTarget: startOptions.restartTarget }
+            : {};
         const prepareAndStart = async (): Promise<void> => {
           try {
             let prepared;
             if (context.installation.kind === "npm") {
               prepared = await manager.prepareNpm({
                 ...context.installation.options,
+                ...restartTargetOverride,
                 version: release.version,
                 ...(context.metadata.repository &&
                 context.metadata.repository !== UPSTREAM_RELEASE_REPOSITORY
@@ -1325,6 +1333,7 @@ export function createHostUpdateCoordinator(
               ).source;
               const installation = context.installation;
               const commonPrepareOptions = {
+                ...restartTargetOverride,
                 version: release.version,
                 artifact,
                 onPrepared,

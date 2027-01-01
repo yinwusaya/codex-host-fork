@@ -61,7 +61,11 @@ import { GroupStoreCore } from "./groups/store-core.ts";
 import { startGroupListRecovery } from "./groups/recovery.ts";
 import type { GroupChatPageFace } from "./groups/GroupChatPage.tsx";
 import { LazyGroupChatPage } from "./groups/LazyGroupChatPage.tsx";
-import { resolveGroupWorkspaceSessionId } from "./groups/open-file-session.ts";
+import {
+  openGroupExternalLink as routeGroupExternalLink,
+  openGroupLinkInSidebarWithFallback as routeGroupLinkInSidebarWithFallback,
+  resolveGroupWorkspaceSessionId,
+} from "./groups/open-file-session.ts";
 import {
   GROUP_MEMORY_TAB_KIND,
   registerGroupMemorySidebar,
@@ -161,6 +165,7 @@ import { SessionHarnessIcon, SessionRoleBadge } from "./SessionHarnessIcon.tsx";
 import { NativeGoalBar } from "./NativeGoalBar.tsx";
 import { registerComposerSuggestion } from "./register-composer-suggestion.ts";
 import { registerUiCards } from "./ui-cards/register-ui-cards.ts";
+import { registerArtifacts } from "./artifacts/register-artifacts.ts";
 import {
   dispatchRelayMigrationProgress,
   dispatchRelayStateChanged,
@@ -170,6 +175,8 @@ import {
 } from "./relay-migration-events.ts";
 import { SessionOpeningOverlayNotice } from "./SessionOpeningNotice.tsx";
 import { handleBoundDraftSession } from "./bind-draft-session.ts";
+import { artifactCommentsStore } from "./artifacts/annotations/artifact-comments-store.ts";
+import { parseArtifactSessionIdentity } from "./artifacts/session-binding.ts";
 import { registerConversationHeaderNotices } from "./register-header-notices.ts";
 import { HostUsageDock } from "./HostUsageDock.tsx";
 import type {
@@ -177,13 +184,7 @@ import type {
   ConversationController,
 } from "@deepseek-ai/dsh-client-ui-conversation/client";
 import type {} from "@deepseek-ai/dsh-client-ui-input-trigger/client";
-import {
-  THREAD_LINK_PATTERN,
-  localThreadId,
-  resolveThreadLinkSessionId,
-  threadReferenceOf,
-  threadReferenceUri,
-} from "@deepseek-ai/dsh-client-ui-conversation/thread-reference";
+import { createChatLinks, createSessionCatalogLookup } from "./chat-links.ts";
 import type {} from "@deepseek-ai/dsh-client-ui-chat/client";
 import type {} from "@deepseek-ai/dsh-api-remotes/client";
 import { setConnectDevicesTab } from "./connect-devices-tab.ts";
@@ -191,6 +192,7 @@ import { LazyConnectDevicesSection } from "./LazyConnectDevicesSection.tsx";
 import { LazyAccountSettingsSection } from "./LazyAccountSettingsSection.tsx";
 import {
   ACCOUNT_DEVICE_PAIR_CHANGED_EVENT,
+  dispatchAccountAuthUpdatedEvent,
   dispatchDevicePairChangedEvent,
   normalizeDevicePairStatus,
 } from "./account-api.ts";
@@ -293,6 +295,7 @@ import {
   LazyProjectlessWorkspaceRow,
   LazyShellZoomRow,
   LazyVoiceSettingsRow,
+  LazyVoiceInputButtonRow,
   LazyWallpaperRow,
 } from "./LazyGeneralSettingsRows.tsx";
 import type { ProjectlessWorkspaceRowFace } from "./ProjectlessWorkspaceRow.tsx";
@@ -383,7 +386,36 @@ export function apply(ctx: ClientContext): void {
   );
   registerComposerSuggestion(ctx, NS);
   registerUiCards(ctx, NS);
+  registerArtifacts(ctx);
   const t = ctx.locale.bind(NS);
+  const browserAvailable = createSnapshotStore<boolean>(false);
+  ctx.inject(["sidebarRightTabs"], (tabsScope) => {
+    tabsScope.effect(() => {
+      const syncBrowserAvailable = (): void => {
+        browserAvailable.set(tabsScope.sidebarRightTabs.get("browser") !== undefined);
+      };
+      const unsubscribe = tabsScope.sidebarRightTabs.subscribe(syncBrowserAvailable);
+      syncBrowserAvailable();
+      return () => {
+        unsubscribe();
+        browserAvailable.set(false);
+      };
+    }, "ui-codexhost: browser tab availability");
+  });
+  const chatLinkOpening = createSnapshotStore<"sidebar" | "new-tab">("sidebar");
+  ctx.inject(["configForms"], (configScope) => {
+    configScope.effect(() => {
+      const settings = configScope.configForms.get<{ linkOpening?: "sidebar" | "new-tab" }>(
+        "ui-chat",
+      );
+      const syncLinkOpening = (): void => {
+        chatLinkOpening.set(settings.getSnapshot().value?.linkOpening ?? "sidebar");
+      };
+      const unsubscribe = settings.subscribe(syncLinkOpening);
+      syncLinkOpening();
+      return unsubscribe;
+    }, "ui-codexhost: group link opening preference");
+  });
   const schedules = registerSchedules(ctx);
   registerMediaPreview(ctx);
   registerCommandPalette(ctx, {
@@ -945,6 +977,9 @@ export function apply(ctx: ClientContext): void {
             blocks: scope.conversation.blocks,
             tray,
             registerSource,
+            openSettings: () => {
+              scope.get("settingsNavigation")?.openSection("general");
+            },
           }),
         },
         LazyVoiceInputButton,
@@ -1042,6 +1077,7 @@ export function apply(ctx: ClientContext): void {
   });
   ctx.inject(["uiSession", "modelDirectories"], (scope) => {
     const { roles, harnessCatalog } = scope.modelDirectories;
+    const groupText = scope.locale.bind(GROUPS_NS);
     const groupStore = new GroupStoreCore({
       selectGroupPanel: () => {
         scope.layout.selectPanel(GROUP_CHAT_PANEL_ID);
@@ -1049,8 +1085,18 @@ export function apply(ctx: ClientContext): void {
       closeGroupPanelIfActive: () => {
         scope.layout.selectPanel(null);
       },
-      openNativeThread: (threadId) => {
-        scope.uiWorkspace.openSession(threadId as SessionId);
+      onThreadUnavailable: () => groupStore.showNotice(groupText("member.previewFailed")),
+      openNativeThread: (threadId, fallbackThreadId, onOpened) => {
+        const options =
+          fallbackThreadId === undefined && onOpened === undefined
+            ? undefined
+            : {
+                ...(fallbackThreadId === undefined
+                  ? {}
+                  : { fallbackSessionId: fallbackThreadId as SessionId }),
+                ...(onOpened === undefined ? {} : { onOpened }),
+              };
+        scope.uiWorkspace.openSession(threadId as SessionId, undefined, options);
       },
       isGroupPanelActive: () =>
         scope.layout.panelInfo.getSnapshot().activePanelId === GROUP_CHAT_PANEL_ID,
@@ -1204,6 +1250,7 @@ export function apply(ctx: ClientContext): void {
       groupStore,
       sessionsList: scope.sessions.list,
       sessionStatus: scope.uiSession.sessionStatus,
+      workspacesList: scope.workspaces.list,
       groupPanelId: GROUP_CHAT_PANEL_ID,
     };
     scope.slots.inject("settings.general.item", () =>
@@ -1389,11 +1436,18 @@ export function apply(ctx: ClientContext): void {
       "ui-codexhost: default group right sidebar to minimum width",
     );
     scope.inject(["sidebarRight", "sidebarRightTabs"], (rightScope) => {
-      registerGroupMemorySidebar(rightScope, groupStore, GROUPS_NS);
       rightScope.effect(
         () =>
           rightScope.sidebarRight.registerPanelSession(GROUP_CHAT_PANEL_ID, groupSidebarSession),
         "ui-codexhost: bind group chat right sidebar",
+      );
+      registerGroupMemorySidebar(
+        rightScope,
+        groupStore,
+        GROUPS_NS,
+        createSessionCatalogLookup(scope.sessions.list, scope.workspaces.list),
+        chatLinkOpening,
+        browserAvailable,
       );
       rightScope.effect(() => {
         const syncExpanded = (): void => {
@@ -1433,7 +1487,6 @@ export function apply(ctx: ClientContext): void {
       };
     };
     // A member Session supplies the workspace, never the destination of a group file quote.
-    const groupText = scope.locale.bind(GROUPS_NS);
     scope.provide("previewPanelComposer", {
       subscribe: subscribeGroupNavigation,
       getSnapshot: () =>
@@ -1461,6 +1514,40 @@ export function apply(ctx: ClientContext): void {
     };
     const isGroupSidebarCancelled = (): boolean =>
       scope.layout.panelInfo.getSnapshot().activePanelId !== GROUP_CHAT_PANEL_ID;
+    const openGroupLinkInSidebar = async (url: string): Promise<boolean> => {
+      const { openGroupLinkInSidebar: openLink } = await import("./groups/open-file.ts");
+      return openLink(
+        {
+          getActiveRoom: getActiveGroupRoom,
+          getSessionCwd,
+          ensureSessionSummary,
+          selectGroupSidebarSession,
+          getCurrentSidebarSessionId: (roomId) => sidebarSessionByRoom.get(roomId),
+          getSidebarRight: () => scope.get("sidebarRight"),
+          isNavigationCancelled: isGroupSidebarCancelled,
+          subscribeNavigation: subscribeGroupNavigation,
+        },
+        url,
+      );
+    };
+    const openGroupExternalLink = (url: string): void => {
+      routeGroupExternalLink(
+        {
+          linkOpening: chatLinkOpening.getSnapshot(),
+          browserAvailable: browserAvailable.getSnapshot(),
+          openInSidebar: openGroupLinkInSidebar,
+          openExternal: (href) => window.open(href, "_blank", "noopener,noreferrer"),
+        },
+        url,
+      );
+    };
+    const openGroupLinkInSidebarWithFallback = (url: string): void => {
+      routeGroupLinkInSidebarWithFallback(
+        openGroupLinkInSidebar,
+        (href) => window.open(href, "_blank", "noopener,noreferrer"),
+        url,
+      );
+    };
 
     const openGroupFile: NonNullable<GroupChatPageFace["openFile"]> = async (path, options) => {
       const { openGroupWorkspaceFile } = await import("./groups/open-file.ts");
@@ -1632,6 +1719,11 @@ export function apply(ctx: ClientContext): void {
             gitStore,
             sharedMemoryActive: sharedMemorySidebarActive,
             openSharedMemory: openGroupSharedMemory,
+            externalLinks: {
+              onOpenExternalLink: openGroupExternalLink,
+              onOpenLinkInSidebar: openGroupLinkInSidebarWithFallback,
+              browserAvailable,
+            },
             voice,
             voiceT: t,
           }),
@@ -1679,90 +1771,19 @@ export function apply(ctx: ClientContext): void {
     );
     pendingOpenRoom?.();
   });
-  const hostIdOfSession = (sessionId: SessionId): string => {
-    const row = ctx.sessions.list.getSnapshot().byId[sessionId];
-    const fromRow =
-      row?.projectionValues?.threadReference?.hostId ?? row?.projectionValues?.remoteHost?.hostId;
-    if (fromRow) return fromRow;
-    const raw = String(sessionId);
-    if (raw.startsWith("web-remote:")) {
-      try {
-        const base64 = raw.slice("web-remote:".length).replaceAll("-", "+").replaceAll("_", "/");
-        const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
-        const bytes = Uint8Array.from(atob(padded), (char) => char.charCodeAt(0));
-        const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
-        if (Array.isArray(parsed) && typeof parsed[0] === "string" && parsed[0]) {
-          return parsed[0];
-        }
-      } catch {
-        // Malformed remote SessionId falls back to local.
-      }
-    }
-    return "local";
-  };
-  const localTarget = (href: string) => {
-    const threadId = localThreadId(href);
-    if (threadId === undefined) return;
-    const sessionId = threadId as SessionId;
-    const row = ctx.sessions.list.getSnapshot().byId[sessionId];
-    const reference = row === undefined ? undefined : threadReferenceOf(row);
-    if (reference === undefined) return;
-    return { sessionId, title: reference.title };
-  };
-  const makeChatLinkResolver = (defaultHostId: () => string) =>
-    Object.assign(
-      (href: string) => {
-        const threadId = resolveThreadLinkSessionId(href, defaultHostId());
-        if (threadId === undefined) return;
-        const sessionId = threadId as SessionId;
-        const destination = new URL(window.location.href);
-        destination.searchParams.set("session", sessionId);
-        return {
-          href: destination.href,
-          open: () => ctx.uiWorkspace.openSession(sessionId),
-        };
+  ctx.provide(
+    "chatLinks",
+    createChatLinks({
+      sessions: ctx.sessions,
+      workspaces: ctx.workspaces,
+      openSession: (sessionId, continuation, options) =>
+        ctx.uiWorkspace.openSession(sessionId, continuation, options),
+      saveAs: async (sessionId, filePath) => {
+        const manager = downloads.peek() ?? (await downloads.load());
+        manager?.start({ sessionId, filePath, saveAs: true });
       },
-      {
-        autoLinkPattern: THREAD_LINK_PATTERN,
-        subscribe: (listener: () => void) => ctx.sessions.list.subscribe(listener),
-      },
-    );
-  const defaultChatLinkResolver = makeChatLinkResolver(() => "local");
-  ctx.provide("chatLinks", {
-    saveAs: async (sessionId, filePath) => {
-      const manager = downloads.peek() ?? (await downloads.load());
-      manager?.start({ sessionId, filePath, saveAs: true });
-    },
-    describe: (href) => {
-      const target = localTarget(href);
-      if (target === undefined) return;
-      return {
-        title: target.title,
-        icon: createElement(SessionHarnessIcon, {
-          sessionId: target.sessionId,
-          list: ctx.sessions.list,
-        }),
-      };
-    },
-    watchTarget: (sessionId, threadId, explicitHostId) => {
-      const hostId = explicitHostId || hostIdOfSession(sessionId);
-      const href = threadReferenceUri({ threadId, hostId, title: "" });
-      const resolved = localThreadId(href);
-      if (resolved === undefined) return;
-      const targetSessionId = resolved as SessionId;
-      const destination = new URL(window.location.href);
-      destination.searchParams.set("session", targetSessionId);
-      return {
-        href,
-        sessionUrl: destination.href,
-        open: () => {
-          ctx.uiWorkspace.openSession(targetSessionId);
-        },
-      };
-    },
-    resolve: defaultChatLinkResolver,
-    resolveForSession: (sessionId) => makeChatLinkResolver(() => hostIdOfSession(sessionId)),
-  });
+    }),
+  );
   registerThreadReferenceDiscovery(ctx);
   registerDroppedFolders(ctx);
   const face = {
@@ -1950,6 +1971,21 @@ export function apply(ctx: ClientContext): void {
   );
   ctx.effect(
     () =>
+      ctx.remote.$on("codexhost/account/changed", (update: unknown) => {
+        // Native Codex also uses this event name, but has no CodexHost sign-in state.
+        if (
+          update &&
+          typeof update === "object" &&
+          "state" in update &&
+          update.state === "signed-out"
+        ) {
+          dispatchAccountAuthUpdatedEvent();
+        }
+      }),
+    "ui-codexhost: clear account views after sign-out",
+  );
+  ctx.effect(
+    () =>
       ctx.remote.$on(ACCOUNT_DEVICE_PAIR_CHANGED_EVENT, (payload) => {
         const status = normalizeDevicePairStatus(payload);
         dispatchDevicePairChangedEvent(status);
@@ -2045,6 +2081,17 @@ export function apply(ctx: ClientContext): void {
         locale: NS,
       },
       LazyNotificationsRow,
+    ),
+  );
+  ctx.slots.inject("settings.general.item", () =>
+    ctx.slots.register(
+      {
+        name: "settings.general.item",
+        id: "codexhost.voice-input-button",
+        order: 20,
+        locale: NS,
+      },
+      LazyVoiceInputButtonRow,
     ),
   );
   ctx.slots.inject("settings.general.item", () =>
@@ -2200,7 +2247,9 @@ export function apply(ctx: ClientContext): void {
             colorScheme,
             navigateToPage: (targetPageId) => {
               if (!openHostSettingsSection) return false;
-              openHostSettingsSection(`codexhost-${targetPageId}`);
+              openHostSettingsSection(
+                targetPageId === "sponsor" ? "codexhost-sponsor" : `codexhost-${targetPageId}`,
+              );
               return true;
             },
           }),
@@ -2313,6 +2362,14 @@ export function apply(ctx: ClientContext): void {
     sessions: ctx.sessions,
     bindVoice: (draftId: SessionId, threadId: SessionId) =>
       realtimeVoice.bindSession(draftId, threadId),
+    bindArtifactComments: (draftId: SessionId, threadId: SessionId) => {
+      const draftIdentity = parseArtifactSessionIdentity(draftId);
+      const canonicalIdentity = parseArtifactSessionIdentity(threadId);
+      artifactCommentsStore.rebindDraftThread(
+        draftIdentity?.originThreadId ?? draftId,
+        canonicalIdentity?.originThreadId ?? threadId,
+      );
+    },
     getConversation: () => ctx.get("conversation"),
     openSession: (sessionId: SessionId) => ctx.uiWorkspace.openSession(sessionId),
   };

@@ -19,10 +19,17 @@ import {
   composerSuggestionParamsSchema,
   NATIVE_CODEX_GOAL_METHOD,
   THREAD_ARCHIVE_CONFIRM_METHOD,
+  THREAD_TREE_ATTACH_METHOD,
   THREAD_TREE_DETACH_METHOD,
   VOICE_CONFIG_GET_METHOD,
   VOICE_CONFIG_SET_METHOD,
   VOICE_PREPARE_METHOD,
+  VOICE_INPUT_BUTTON_SET_METHOD,
+  VOICE_LOCAL_MODEL_STATUS_METHOD,
+  VOICE_LOCAL_MODEL_DOWNLOAD_METHOD,
+  VOICE_LOCAL_MODEL_CANCEL_METHOD,
+  VOICE_LOCAL_MODEL_REMOVE_METHOD,
+  voiceInputButtonSetParamsSchema,
   WORKTREE_CREATE_METHOD,
   WORKTREE_INSPECT_METHOD,
   voiceConfigUpdateParamsSchema,
@@ -55,10 +62,12 @@ import {
   VoiceConfigValidationError,
   getVoiceConfig,
   setVoiceConfig,
+  setVoiceInputButtonHidden,
   prepareVoice,
   transcribeVoice,
   voiceStatus,
 } from "./voice-transcription.js";
+import { getVoiceLocalModelManager } from "./voice-local-model.js";
 import { DelegationControlError } from "./delegation-types.js";
 import { createManagedWorktree, inspectWorktreeDirectory } from "./delegation-worktree.js";
 import { ItemDeltaOffsetTracker, type ClientChannelEvents } from "./client-channel-events.js";
@@ -79,6 +88,7 @@ import { activePreviewFields } from "./external-turn-projection.js";
 import { threadSectionFields } from "./external-thread-repository.js";
 import { readExternalWorkspaceSnapshot } from "./native-workspace-snapshot.js";
 import { listNativeProjects } from "./native-project-list.js";
+import type { DesktopProjectSync } from "./desktop-project-sync.js";
 import {
   NativeClientChannel,
   type NativeClientChannelDependencies,
@@ -94,6 +104,7 @@ import { isGroupMethod } from "./group-room-requests.js";
 import { isScheduleMethod } from "./schedule-requests.js";
 import { mergeDeveloperInstructionsWithHostSkills } from "./host-skills-prompt.js";
 import { shouldInjectSidebarBrowserPrompt } from "./sidebar-browser-prompt.js";
+import { isArtifactsMethod } from "./artifacts/requests.js";
 import { isUiCardsMethod } from "./ui-cards-requests.js";
 
 const OFFICIAL_METHODS: Readonly<Record<string, "native" | "host">> = {
@@ -132,6 +143,7 @@ const OFFICIAL_METHODS: Readonly<Record<string, "native" | "host">> = {
   "codexhost/thread/command/execute": "host",
   "codexhost/thread/pins/set": "host",
   "codexhost/thread/pins/reorder": "host",
+  [THREAD_TREE_ATTACH_METHOD]: "host",
   [THREAD_TREE_DETACH_METHOD]: "host",
   "codexhost/thread/usage/inspect": "host",
   "codexhost/thread/inspect": "native",
@@ -189,6 +201,7 @@ export async function prepareClientNativeThreadStart(
     {
       uiCards: allowUiCards,
       sidebarBrowser: allowSidebarBrowser,
+      artifacts: allowSidebarBrowser,
       environment,
     },
   );
@@ -215,7 +228,10 @@ export interface ClientInteractionSource {
   respondQuestion(response: JsonValue): Promise<boolean>;
 }
 
-export function toConsoleHostReply(message: JsonValue): ConsoleHostReply {
+export function toConsoleHostReply(
+  message: JsonValue,
+  options?: { readonly includeErrorData?: boolean },
+): ConsoleHostReply {
   if (isRecord(message) && "result" in message) {
     return { result: (message.result ?? null) as JsonValue };
   }
@@ -224,6 +240,9 @@ export function toConsoleHostReply(message: JsonValue): ConsoleHostReply {
     error: {
       code: typeof error?.code === "number" ? error.code : -32603,
       message: typeof error?.message === "string" ? error.message : "Host request failed",
+      ...(options?.includeErrorData && error?.data !== undefined
+        ? { data: error.data as JsonValue }
+        : {}),
     },
   };
 }
@@ -251,6 +270,7 @@ export function createControlRequestAbort(
 }
 
 export interface ClientChannelHostDependencies {
+  readonly projectSync?: DesktopProjectSync | undefined;
   readonly events: ClientChannelEvents;
   readonly interactions: ClientInteractionSource;
   environment(): NodeJS.ProcessEnv;
@@ -501,6 +521,44 @@ export class ClientChannelHost {
       void prepareVoice(this.#host.environment()).catch(() => undefined);
       return { result: {} };
     }
+    if (method === VOICE_INPUT_BUTTON_SET_METHOD) {
+      const parsed = voiceInputButtonSetParamsSchema.safeParse(params);
+      if (!parsed.success)
+        return { error: { code: -32602, message: "Invalid voice input button settings" } };
+      return {
+        result: jsonValueSchema.parse(
+          await setVoiceInputButtonHidden(parsed.data.hidden, this.#host.environment()),
+        ),
+      };
+    }
+    if (method === VOICE_LOCAL_MODEL_STATUS_METHOD) {
+      return {
+        result: jsonValueSchema.parse(
+          getVoiceLocalModelManager(this.#host.environment()).getStatus(),
+        ),
+      };
+    }
+    if (method === VOICE_LOCAL_MODEL_DOWNLOAD_METHOD) {
+      return {
+        result: jsonValueSchema.parse(
+          await getVoiceLocalModelManager(this.#host.environment()).download(),
+        ),
+      };
+    }
+    if (method === VOICE_LOCAL_MODEL_CANCEL_METHOD) {
+      return {
+        result: jsonValueSchema.parse(
+          await getVoiceLocalModelManager(this.#host.environment()).cancel(),
+        ),
+      };
+    }
+    if (method === VOICE_LOCAL_MODEL_REMOVE_METHOD) {
+      return {
+        result: jsonValueSchema.parse(
+          await getVoiceLocalModelManager(this.#host.environment()).remove(),
+        ),
+      };
+    }
     if (method === "codexhost/voice/transcribe")
       return {
         result: jsonValueSchema.parse(await transcribeVoice(params, this.#host.environment())),
@@ -610,7 +668,8 @@ export class ClientChannelHost {
       method !== THREAD_TREE_DETACH_METHOD &&
       !isGroupMethod(method) &&
       !isScheduleMethod(method) &&
-      !isUiCardsMethod(method)
+      !isUiCardsMethod(method) &&
+      !isArtifactsMethod(method)
     ) {
       const location = await this.#host.locateExternalThread(params.threadId);
       if (location.kind === "error") return { error: location.error };
@@ -767,6 +826,17 @@ export class ClientChannelHost {
         this.#host.onNativeDirectInput?.(params.threadId);
       }
       const reply = normalize(await nativeChannel.request(method, nativeParams));
+      if (this.#host.projectSync && method.startsWith("project/") && !("error" in reply)) {
+        try {
+          void this.#host.projectSync
+            .onProjectCommitted(method, nativeParams, reply.result)
+            .catch(() => {
+              // Desktop project sync must never block or fail a confirmed native project mutation.
+            });
+        } catch {
+          // Guard synchronous throws as well as rejected promises.
+        }
+      }
       if (method === "thread/delete" && !("error" in reply) && typeof params.threadId === "string")
         await this.#host.onNativeThreadDeleted?.(params.threadId);
       if (method === "thread/archive" && !("error" in reply) && typeof params.threadId === "string")

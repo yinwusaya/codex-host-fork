@@ -1,4 +1,5 @@
 /** In-memory projection of the CH protocol onto the existing Web UI wire format. */
+import { finalReplyIndexes } from "@codexhost/session-runtime";
 import { commandItem } from "./ch-command-actions.ts";
 import { hasBrowserSurface, mcpResultText } from "./ch-mcp-result.ts";
 import { createHash } from "node:crypto";
@@ -27,7 +28,8 @@ import {
 } from "./collab-tool-normalize.ts";
 import { conversationItems } from "./ch-file-operations.ts";
 import { SessionLog, type ProjectionListener, type WireEvent } from "./session-log.ts";
-import { isUiCardWireEvent, syncTurnViewsWithUiCards } from "./ch-ui-cards.ts";
+import { syncTurnViewsWithUiCards } from "./ch-ui-cards.ts";
+import { isThreadOverlayWireEvent } from "./artifacts/ch-artifacts.ts";
 import { threadListTitle } from "./ch-thread-title.ts";
 import { isRecord, threadListMeta } from "./ch-thread-time.ts";
 import { summarizeTurnDiffs, type SummarizableFileDiff } from "./ch-turn-changes.ts";
@@ -161,17 +163,9 @@ function markdownImageAlt(path: string): string {
   return name.replace(/[\\[\]]/gu, (character) => `\\${character}`);
 }
 
-function isFinalAgentPhase(value: unknown): boolean {
-  return value === "final" || value === "final_answer";
-}
-
 function agentItemText(item: ChItem): string {
   const text = item.codexhostNativeText ?? item.text;
   return typeof text === "string" && text.trim() ? text : "";
-}
-
-function isSynchronousToolItem(item: ChItem): boolean {
-  return item.type !== "agentMessage" && item.type !== "userMessage" && item.type !== "reasoning";
 }
 
 function isReasoningTranscriptTwin(
@@ -183,56 +177,6 @@ function isReasoningTranscriptTwin(
     item.command === REASONING_TRANSCRIPT_COMMAND &&
     reasoningPreviewIds.has(`${item.id}-summary`)
   );
-}
-
-/** Include every explicit final and the last unmarked reply before each later user steer. */
-function finalAssistantItemIds(
-  items: readonly ChItem[],
-  reasoningPreviewIds: ReadonlySet<string>,
-  projected: ReadonlyMap<string, HostItem>,
-): string[] {
-  const selected = new Set<number>();
-  let candidate: number | null = null;
-  let blocked = false;
-  let segmentHasFinal = false;
-  const flush = () => {
-    if (!segmentHasFinal && candidate !== null && !blocked) selected.add(candidate);
-    candidate = null;
-    blocked = false;
-    segmentHasFinal = false;
-  };
-  for (const [index, item] of items.entries()) {
-    if (isReasoningTranscriptTwin(item, reasoningPreviewIds)) continue;
-    if (item.type === "imageGeneration" && projected.get(item.id)?.type === "imageGeneration") {
-      selected.add(index);
-      continue;
-    }
-    if (item.type === "userMessage") {
-      flush();
-      continue;
-    }
-    if (item.type === "agentMessage") {
-      const text = agentItemText(item);
-      if (isFinalAgentPhase(item.phase)) {
-        segmentHasFinal = true;
-        if (text && typeof item.id === "string") selected.add(index);
-      } else if (item.phase === undefined || item.phase === null) {
-        if (text) {
-          candidate = index;
-          blocked = false;
-        }
-      } else if (candidate !== null) {
-        blocked = true;
-      }
-      continue;
-    }
-    if (candidate !== null && isSynchronousToolItem(item)) blocked = true;
-  }
-  flush();
-  return [...selected]
-    .sort((left, right) => left - right)
-    .map((index) => items[index]?.id)
-    .filter((id): id is string => typeof id === "string");
 }
 
 function itemOf(
@@ -380,10 +324,12 @@ function outcome(turn: ChTurn): TurnOutcomeShape {
       : { status: "succeeded" };
 }
 
+const ELIGIBLE_HANDOFF_END_RE = /^(?:completed|unknown|max-tokens|aborted|interrupted|error)$/;
+
 function isEligibleHandoffTurnEnd(event: WireEvent): boolean {
   if (event.type !== "turn/end") return false;
   const kind = (event.data as { reason?: { kind?: unknown } } | undefined)?.reason?.kind;
-  return kind === "completed" || kind === "unknown";
+  return typeof kind === "string" && ELIGIBLE_HANDOFF_END_RE.test(kind);
 }
 
 export type ChHandoffTurnBoundary =
@@ -785,7 +731,8 @@ export class ChThreadView {
   handoffTurnBoundary(atSeq?: number): ChHandoffTurnBoundary {
     this.ensureCurrent();
     if (atSeq !== undefined) {
-      const lastTurnId = this.forkTurnId(atSeq);
+      const end = this.log.events.find((e) => e.seq === atSeq && isEligibleHandoffTurnEnd(e));
+      const lastTurnId = end && this.turnIdForRenderTurn((end.data as { turn: number }).turn);
       return lastTurnId ? { kind: "turn", lastTurnId } : { kind: "unavailable" };
     }
     for (let index = this.log.events.length - 1; index >= 0; index -= 1) {
@@ -816,7 +763,11 @@ export class ChThreadView {
     let currentTurn: number | undefined;
     for (const event of this.log.events) {
       if (event.type === "turn/start") currentTurn = (event.data as { turn: number }).turn;
-      if (currentTurn === view.turn && event.type === "user/message" && !isUiCardWireEvent(event))
+      if (
+        currentTurn === view.turn &&
+        event.type === "user/message" &&
+        !isThreadOverlayWireEvent(event)
+      )
         return { seq: event.seq, turnId: turn.id, input: messages[0].content };
     }
   }
@@ -849,7 +800,7 @@ export class ChThreadView {
       if (
         currentRenderTurn !== undefined &&
         event.type === "user/message" &&
-        !isUiCardWireEvent(event) &&
+        !isThreadOverlayWireEvent(event) &&
         !firstUserSeqByRenderTurn.has(currentRenderTurn)
       ) {
         firstUserSeqByRenderTurn.set(currentRenderTurn, event.seq);
@@ -931,12 +882,14 @@ export class ChThreadView {
     return type === "turnStarted" ? turn?.startSeq : turn?.endSeq;
   }
 
-  /** Synchronize Thread-scoped UI Card nodes into this view's `SessionLog`. */
-  syncUiCards(cards: readonly UiCardRecord[], deferUnmatchedTurns = false): boolean {
+  syncOverlay(sync: (log: SessionLog, turns: ReadonlyMap<string, TurnView>) => boolean): boolean {
     this.ensureCurrent();
-    const changed = syncTurnViewsWithUiCards(this.log, this.turns, cards, deferUnmatchedTurns);
+    const changed = sync(this.log, this.turns);
     if (changed) this.publishMessageRewind();
     return changed;
+  }
+  syncUiCards(cards: readonly UiCardRecord[], deferUnmatchedTurns = false): boolean {
+    return this.syncOverlay((l, t) => syncTurnViewsWithUiCards(l, t, cards, deferUnmatchedTurns));
   }
 
   /** Older native pages are projected separately, without changing the visible tail. */
@@ -1674,7 +1627,13 @@ export class ChThreadView {
         const answer = items.findLast(
           (item) => item.type === "agentMessage" && item.phase === "final_answer",
         );
-        const finalItemIds = finalAssistantItemIds(items, reasoningPreviewIds, view.items);
+        const replies = finalReplyIndexes(items, {
+          completed: turn.status === "completed",
+          text: agentItemText,
+          isReasoningTwin: (item) => isReasoningTranscriptTwin(item, reasoningPreviewIds),
+          isImageResult: (item) => view.items.get(item.id)?.type === "imageGeneration",
+        });
+        const finalItemIds = items.flatMap((item, index) => (replies.has(index) ? [item.id] : []));
         if (finalItemIds.length > 0)
           projector.finish(outcome(turn), finalItemIds.at(-1)!, finalItemIds);
         else projector.finish(outcome(turn), answer?.id ?? null);

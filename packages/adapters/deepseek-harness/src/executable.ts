@@ -418,38 +418,62 @@ export function resolveWindowsTaskkillPath(environment: NodeJS.ProcessEnv): stri
 }
 
 // A helper may exit between taskkill /T enumerating and stopping it. Recover
-// only when stdout confirms our root and every failed descendant is gone.
-function latin1FromHex(hex: string): string {
-  return Buffer.from(hex, "hex").toString("latin1");
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-}
-
+// only when the decoded taskkill output confirms our root and every missing
+// descendant, and live process checks confirm the whole tree is gone.
 const WINDOWS_EN_SUCCESS =
-  /^SUCCESS: The process with PID (\d+) \(child process of PID (\d+)\) has been terminated\.$/u;
+  /^SUCCESS:\s*The process with PID (\d+) \(child process of PID (\d+)\) has been terminated\.$/u;
 const WINDOWS_EN_ERROR =
-  /^ERROR: The process with PID (\d+) \(child process of PID (\d+)\) could not be terminated\.$/u;
-const CP936_PID_FIELD_SOURCE = String.raw`PID\s+(?:${escapeRegExp(latin1FromHex("ceaa"))}\s+)?`; // "PID " or "PID 为 "
-const CP936_MIDDLE = ` ${latin1FromHex("28caf4d3da20")}`; // " (属于 "
-const CP936_SUFFIX = latin1FromHex("20d7d3bdf8b3cc29b5c4bdf8b3cca1a3"); // " 子进程)的进程。"
-const WINDOWS_CP936_SUCCESS = new RegExp(
-  `^${escapeRegExp(latin1FromHex("b3c9b9a63a20d2d1d6d5d6b920"))}${CP936_PID_FIELD_SOURCE}(\\d+)${escapeRegExp(CP936_MIDDLE)}${CP936_PID_FIELD_SOURCE}(\\d+)${escapeRegExp(CP936_SUFFIX)}$`,
-  "u",
-);
-const WINDOWS_CP936_ERROR = new RegExp(
-  `^${escapeRegExp(latin1FromHex("b4edcef33a20cedeb7a8d6d5d6b920"))}${CP936_PID_FIELD_SOURCE}(\\d+)${escapeRegExp(CP936_MIDDLE)}${CP936_PID_FIELD_SOURCE}(\\d+)${escapeRegExp(CP936_SUFFIX)}$`,
-  "u",
-);
-const WINDOWS_EN_REASON = /^Reason:\s+\S.*\.$/u;
-const CP936_REASON_PREFIX = latin1FromHex("d4add2f23a20"); // "原因: "
-const CP936_REASON_SUFFIX = latin1FromHex("a1a3"); // "。"
+  /^ERROR:\s*The process with PID (\d+) \(child process of PID (\d+)\) could not be terminated\.$/u;
+const WINDOWS_ZH_SUCCESS =
+  /^成功\s*[:：]\s*已终止\s+PID\s+(?:为\s+)?(\d+)\s*\(\s*属于\s+PID\s+(?:为\s+)?(\d+)\s+子进程\s*\)的进程。$/u;
+const WINDOWS_ZH_ERROR =
+  /^错误\s*[:：]\s*无法终止\s+PID\s+(?:为\s+)?(\d+)\s*\(\s*属于\s+PID\s+(?:为\s+)?(\d+)\s+子进程\s*\)的进程。$/u;
+const WINDOWS_EN_NOT_FOUND = /^ERROR:\s*The process "(\d+)" not found\.$/u;
+const WINDOWS_ZH_NOT_FOUND = /^错误\s*[:：]\s*没有找到进程 "(\d+)"。$/u;
+export const WINDOWS_ROOT_EXITED_PATTERN = /Windows root (?:already exited|exited while waiting)/u;
+export const WINDOWS_TASKKILL_ROOT_NOT_FOUND_PATTERN =
+  /^Windows taskkill exited with status (?:128|255) \(reason=rootNotFound(?:[,)])/u;
+const WINDOWS_REASON_EN = /^Reason:\s+(.+)$/u;
+const WINDOWS_REASON_ZH = /^原因\s*[:：]\s*(.+)$/u;
 const MAX_TASKKILL_DIAGNOSTIC_LENGTH = 400;
 let windowsTaskkillQueue: Promise<void> = Promise.resolve();
 
 function windowsRootExited(child: ChildProcess): boolean {
   return child.exitCode !== null || child.signalCode !== null;
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code !== "ESRCH";
+  }
+}
+
+type WindowsTaskkillFailureReason = "rootNotFound" | "emptyOutput" | "unmatchedOutput";
+
+function matchWindowsRootNotFoundPid(stderr: Buffer): number | null {
+  const lines = decodeWindowsOutput(stderr)
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length !== 1) return null;
+  const line = lines[0]!;
+  const match = WINDOWS_EN_NOT_FOUND.exec(line) ?? WINDOWS_ZH_NOT_FOUND.exec(line);
+  return match ? Number(match[1]) : null;
+}
+
+function classifyWindowsTaskkillFailure(
+  pid: number,
+  stdout: Buffer,
+  stderr: Buffer,
+): WindowsTaskkillFailureReason {
+  if (decodeWindowsOutput(stdout).trim().length === 0) {
+    if (decodeWindowsOutput(stderr).trim().length === 0) return "emptyOutput";
+    if (matchWindowsRootNotFoundPid(stderr) === pid) return "rootNotFound";
+  }
+  return "unmatchedOutput";
 }
 
 function compactTaskkillDiagnostic(value: string): string {
@@ -503,56 +527,147 @@ function formatTaskkillFailure(error: ExecFileFailure, stderr: Buffer): string {
   return parts.join(", ");
 }
 
-function isCompleteWindowsReason(line: string): boolean {
-  const reason = line.trim();
-  if (!reason || /\d|PID/u.test(reason)) return false;
-  if (WINDOWS_EN_REASON.test(reason)) return true;
-  return (
-    reason.startsWith(CP936_REASON_PREFIX) &&
-    reason.endsWith(CP936_REASON_SUFFIX) &&
-    reason.length > CP936_REASON_PREFIX.length + CP936_REASON_SUFFIX.length
-  );
+function matchWindowsReason(line: string): string | null {
+  const match = WINDOWS_REASON_EN.exec(line) ?? WINDOWS_REASON_ZH.exec(line);
+  const reason = match?.[1]?.trim();
+  if (!reason || !/[.。]$/u.test(reason)) return null;
+  return reason;
 }
-function confirmedWindowsTreeExit(root: number, stdout: Buffer, stderr: Buffer): boolean {
-  if (!stdout?.length || !stderr?.length) return false;
-  const stopped = new Set<number>();
-  const record = (line: string, failed: boolean): boolean => {
-    const trimmed = line.trim();
-    const pair = failed
-      ? (WINDOWS_EN_ERROR.exec(trimmed) ?? WINDOWS_CP936_ERROR.exec(trimmed))
-      : (WINDOWS_EN_SUCCESS.exec(trimmed) ?? WINDOWS_CP936_SUCCESS.exec(trimmed));
-    if (!pair) return false;
-    const pid = Number(pair[1]);
-    const parent = Number(pair[2]);
-    if (pid <= 0 || pid > 0x7fffffff || stopped.has(pid)) return false;
-    if (pid === root) {
-      if (failed || parent !== process.pid) return false;
-    } else if (!stopped.has(parent)) {
-      return false;
-    }
-    if (failed) {
-      try {
-        process.kill(pid, 0);
-        return false;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException)?.code !== "ESRCH") return false;
-      }
-    }
-    stopped.add(pid);
+
+function isAbsentProcessReason(reason: string, pid: number): boolean {
+  if (/^There is no running instance of the task\.$/u.test(reason)) return true;
+  if (/^没有此任务的实例在运行。$/u.test(reason)) return true;
+  const english = /^The process "(\d+)" not found\.$/u.exec(reason);
+  if (english) return Number(english[1]) === pid;
+  const chinese = /^没有找到进程\s*"(\d+)"。$/u.exec(reason);
+  return chinese !== null && Number(chinese[1]) === pid;
+}
+
+interface WindowsProcessReport {
+  readonly pid: number;
+  readonly parent: number;
+  readonly failed: boolean;
+}
+
+function parseWindowsProcessReports(stdout: Buffer, stderr: Buffer): WindowsProcessReport[] | null {
+  const stdoutLines = decodeWindowsOutput(stdout)
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const stderrLines = decodeWindowsOutput(stderr)
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (stderrLines.length === 0 || stderrLines.length % 2 !== 0) return null;
+  const reports = new Map<number, WindowsProcessReport>();
+  const addReport = (report: WindowsProcessReport): boolean => {
+    if (report.pid <= 0 || report.pid > 0x7fffffff || reports.has(report.pid)) return false;
+    reports.set(report.pid, report);
     return true;
   };
-  // Read ASCII PID fields independent of the OEM code page. Walk child-first
-  // reports backwards so each parent must already be accounted for.
-  const successes = stdout.toString("latin1").trim().split(/\r?\n/u);
-  if (!successes.reverse().every((line) => record(line, false))) return false;
-  const errors = stderr.toString("latin1").split(/\r?\n/u).filter(Boolean);
-  if (!errors.length || errors.length % 2 !== 0) return false;
-  while (errors.length) {
-    const reason = errors.pop();
-    const line = errors.pop();
-    if (!line || !reason || !isCompleteWindowsReason(reason) || !record(line, true)) return false;
+  for (const line of stdoutLines) {
+    const match = WINDOWS_EN_SUCCESS.exec(line) ?? WINDOWS_ZH_SUCCESS.exec(line);
+    if (!match) return null;
+    if (
+      !addReport({
+        pid: Number(match[1]),
+        parent: Number(match[2]),
+        failed: false,
+      })
+    )
+      return null;
   }
-  return stopped.has(root);
+  for (let index = 0; index < stderrLines.length; index += 2) {
+    const line = stderrLines[index]!;
+    const reason = matchWindowsReason(stderrLines[index + 1]!);
+    const match = WINDOWS_EN_ERROR.exec(line) ?? WINDOWS_ZH_ERROR.exec(line);
+    if (!match || !reason) return null;
+    const pid = Number(match[1]);
+    if (!isAbsentProcessReason(reason, pid)) return null;
+    if (!addReport({ pid, parent: Number(match[2]), failed: true })) return null;
+  }
+  return reports.size === 0 ? null : [...reports.values()];
+}
+
+function windowsReportsAllExited(
+  child: ChildProcess,
+  root: number,
+  reports: readonly WindowsProcessReport[],
+): boolean {
+  for (const report of reports) {
+    if (report.pid === root) {
+      if (!windowsRootExited(child) && isProcessAlive(root)) return false;
+    } else if (isProcessAlive(report.pid)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function waitForWindowsTreeExit(
+  child: ChildProcess,
+  root: number,
+  reports: readonly WindowsProcessReport[],
+  deadline: number,
+): Promise<boolean> {
+  const check = (): boolean => windowsReportsAllExited(child, root, reports);
+  if (check()) return Promise.resolve(true);
+  const remainingMs = deadline - Date.now();
+  if (remainingMs <= 0) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (exited: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearInterval(pollTimer);
+      clearTimeout(deadlineTimer);
+      if (typeof child.off === "function") child.off("exit", onExit);
+      resolve(exited);
+    };
+    const checkAndFinish = (): void => {
+      if (check()) finish(true);
+    };
+    const onExit = (): void => checkAndFinish();
+    const pollTimer = setInterval(checkAndFinish, Math.min(10, Math.max(1, remainingMs)));
+    pollTimer.unref?.();
+    const deadlineTimer = setTimeout(() => {
+      checkAndFinish();
+      finish(false);
+    }, remainingMs);
+    deadlineTimer.unref?.();
+    if (typeof child.once === "function") child.once("exit", onExit);
+    checkAndFinish();
+  });
+}
+
+async function confirmedWindowsTreeExit(
+  child: ChildProcess,
+  root: number,
+  stdout: Buffer,
+  stderr: Buffer,
+  deadline: number,
+): Promise<boolean> {
+  const reports = parseWindowsProcessReports(stdout, stderr);
+  if (!reports) return false;
+  const byPid = new Map(reports.map((report) => [report.pid, report]));
+  const rootReport = byPid.get(root);
+  if (!rootReport || rootReport.parent !== process.pid) return false;
+  for (const report of reports) {
+    const visited = new Set<number>();
+    let current = report;
+    while (current.pid !== root) {
+      if (visited.has(current.pid)) return false;
+      visited.add(current.pid);
+      const parent = byPid.get(current.parent);
+      if (!parent) return false;
+      current = parent;
+    }
+  }
+  for (const report of reports) {
+    if (report.failed && report.pid !== root && isProcessAlive(report.pid)) return false;
+  }
+  if (!(await waitForWindowsTreeExit(child, root, reports, deadline))) return false;
+  return windowsReportsAllExited(child, root, reports);
 }
 
 async function taskkillWindowsProcessTree(
@@ -642,12 +757,23 @@ async function taskkillWindowsProcessTree(
   if (!result.error) return;
   const error = result.error;
   const detail = formatTaskkillFailure(error, result.stderr);
-  if (error.code === 128 || error.code === "128") {
-    if (confirmedWindowsTreeExit(pid, result.stdout, result.stderr)) return;
-    throw new Error(`Windows taskkill exited with status 128 (${detail})`);
+  const numericCode =
+    typeof error.code === "number"
+      ? error.code
+      : typeof error.code === "string" && /^\d+$/u.test(error.code)
+        ? Number(error.code)
+        : undefined;
+  if (numericCode === 128 || numericCode === 255) {
+    if (await confirmedWindowsTreeExit(child, pid, result.stdout, result.stderr, deadline)) {
+      return;
+    }
+    const reason = classifyWindowsTaskkillFailure(pid, result.stdout, result.stderr);
+    throw new Error(
+      `Windows taskkill exited with status ${numericCode} (reason=${reason}, ${detail})`,
+    );
   }
-  if (typeof error.code === "number") {
-    throw new Error(`Windows taskkill exited with status ${error.code} (${detail})`);
+  if (numericCode !== undefined) {
+    throw new Error(`Windows taskkill exited with status ${numericCode} (${detail})`);
   }
   if (error.signal) {
     if (error.killed) {

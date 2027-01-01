@@ -181,6 +181,34 @@ export interface NativeSteerInput {
   group?: { imagePaths?: readonly string[]; beforeSend?: () => void };
 }
 
+function awaitSteerWithShutdownSignal<T>(
+  execution: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  if (!signal) return execution;
+  if (signal.aborted) {
+    void execution.catch(() => undefined);
+    return Promise.reject(new Error("Host is shutting down before steer confirmation arrived"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      void execution.catch(() => undefined);
+      reject(new Error("Host is shutting down before steer confirmation arrived"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    execution.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 /**
  * Hands steered input to the Harness's native insertion primitive. Once the Harness takes it,
  * the Host shows it in that Turn: the Harness receives rewritten Delegation mentions, Desktop
@@ -193,6 +221,7 @@ export async function insertNativeSteer(
   host: {
     rewriteMentions?: (text: string) => Promise<string>;
     beforeExecute?(): void;
+    signal?: AbortSignal | undefined;
     project(
       turnId: HostTurnId,
       item: HostUserMessageItem,
@@ -214,9 +243,15 @@ export async function insertNativeSteer(
   if (thread.ephemeralTurnIds?.has(input.turnId)) {
     throw new ExternalSteerNotTakenError("External command Turn does not accept native steering");
   }
+  if (host.signal?.aborted) {
+    throw new ExternalSteerNotTakenError("Host is shutting down before steer submission");
+  }
   const { session } = thread;
   let handedOff = false;
   const beforeSend = () => {
+    if (host.signal?.aborted) {
+      throw new ExternalSteerNotTakenError("Host is shutting down before steer submission");
+    }
     input.group?.beforeSend?.();
     handedOff = true;
   };
@@ -234,10 +269,13 @@ export async function insertNativeSteer(
         ...(input.group?.imagePaths?.length ? { imagePaths: input.group.imagePaths } : {}),
       };
       if (input.group?.beforeSend && session.executeQueuedSteer) {
-        result = await session.executeQueuedSteer(command, beforeSend);
+        result = await awaitSteerWithShutdownSignal(
+          session.executeQueuedSteer(command, beforeSend),
+          host.signal,
+        );
       } else {
         beforeSend();
-        result = await session.execute(command);
+        result = await awaitSteerWithShutdownSignal(session.execute(command), host.signal);
       }
     } catch (error) {
       if (!handedOff)
@@ -361,6 +399,7 @@ export class ExternalTurnSteering<Thread extends SteeringThread = SteeringThread
     start: StartSteeredTurn,
     insert: InsertSteeredInput,
     beforeQueueAdvance?: () => void,
+    beforeDelivery?: () => Promise<void>,
   ): Promise<ExternalSteerStarted> {
     try {
       const input = parseInput(params);
@@ -388,7 +427,14 @@ export class ExternalTurnSteering<Thread extends SteeringThread = SteeringThread
           true,
         );
       }
-      const result = this.#deliver(thread, input, start, insert, beforeQueueAdvance);
+      const result = this.#deliver(
+        thread,
+        input,
+        start,
+        insert,
+        beforeQueueAdvance,
+        beforeDelivery,
+      );
       if (key) {
         const receipt = { fingerprint: steerFingerprint(params), result, settled: false };
         this.#receipts.set(key, receipt);
@@ -423,6 +469,7 @@ export class ExternalTurnSteering<Thread extends SteeringThread = SteeringThread
     start: StartSteeredTurn,
     insert: InsertSteeredInput,
     beforeQueueAdvance: (() => void) | undefined,
+    beforeDelivery: (() => Promise<void>) | undefined,
   ): Promise<ExternalSteerStarted> {
     const delivery =
       input.delivery === "newTurn" || isHarnessCommand(thread, input.text)
@@ -479,7 +526,8 @@ export class ExternalTurnSteering<Thread extends SteeringThread = SteeringThread
     const admit = (
       candidate: ThreadSteerDelivery | Promise<ThreadSteerDelivery>,
     ): Promise<ExternalSteerStarted> => {
-      if (typeof candidate === "string" && !this.admission) return deliver(candidate);
+      if (typeof candidate === "string" && !this.admission && !beforeDelivery)
+        return deliver(candidate);
       if (this.hasPending(thread.id))
         throw new ExternalSteerError(-32072, "External Thread is already changing direction", true);
       const failure = Promise.withResolvers<never>();
@@ -500,6 +548,13 @@ export class ExternalTurnSteering<Thread extends SteeringThread = SteeringThread
       this.#pending.set(thread.id, pending);
       const ready = Promise.resolve(candidate).then(async (mode) => {
         if (failureReason) throw failureReason;
+        if (beforeDelivery) {
+          try {
+            await beforeDelivery();
+          } catch {
+            throw new ExternalSteerError(-32074, "Cannot save queued input before steering", true);
+          }
+        }
         if (await this.admission?.sharedHarnessDisabled(thread))
           throw new ExternalSteerError(-32070, "Harness is unavailable", true);
         return mode;

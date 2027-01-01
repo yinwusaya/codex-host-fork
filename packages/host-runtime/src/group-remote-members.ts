@@ -28,11 +28,13 @@ import {
   type ThreadRoleSnapshot,
 } from "@codexhost/shared-contracts";
 import { DelegationControlError, type DelegationControlErrorCode } from "./delegation-types.js";
+import { parseGeneratedGroupImages } from "./group-attachments.js";
 import type { InspectedGroupMemberThread } from "./group-member-config.js";
 import type { CompactGroupMemberOutcome, InspectedGroupMemberUsage } from "./group-member-usage.js";
 import { GroupWakeSuperseded } from "./group-native-turns.js";
 import type { GroupTurnCompletionDetails } from "./group-room-host.js";
 import type { GroupTurnFinalResult } from "./group-turn-text.js";
+import { deliverGroupUnreadFile, type GroupUnreadFile } from "./group-unread-file.js";
 import { readPeerDelegationBridges } from "./remote-peer-delegation.js";
 
 export const GROUP_WAKE_MESSAGE_PREFIX = "group-wake:";
@@ -378,11 +380,18 @@ function parseFinalResult(raw: unknown): GroupTurnFinalResult | undefined {
   const commentaryFallback =
     typeof raw.commentaryFallback === "string" ? raw.commentaryFallback : undefined;
   const trailingNoReply = raw.trailingNoReply === true ? true : undefined;
-  if (text === undefined && commentaryFallback === undefined && trailingNoReply === undefined) {
+  const generatedImages = parseGeneratedGroupImages(raw.generatedImages);
+  if (
+    !generatedImages.length &&
+    text === undefined &&
+    commentaryFallback === undefined &&
+    !trailingNoReply
+  ) {
     return undefined;
   }
   return {
     ...(text !== undefined ? { text } : {}),
+    ...(generatedImages.length ? { generatedImages } : {}),
     ...(commentaryFallback !== undefined ? { commentaryFallback } : {}),
     ...(trailingNoReply !== undefined ? { trailingNoReply } : {}),
   };
@@ -1014,6 +1023,7 @@ export class RemoteGroupMemberCoordinator {
     context: string;
     claimWake: () => boolean;
     imagePaths?: readonly string[] | undefined;
+    unreadFile?: GroupUnreadFile | undefined;
   }): Promise<string | null> {
     const threadKey = this.trackMember(input.hostId, input.threadId);
     const memberGeneration = this.#members.get(threadKey)!.generation;
@@ -1074,6 +1084,8 @@ export class RemoteGroupMemberCoordinator {
     }
     this.#cancelBusyRecovery(threadKey);
 
+    const { bridge, callbacks } = this.options;
+    const context = await deliverGroupUnreadFile(bridge, input, callbacks.diagnose);
     if (!input.claimWake()) {
       throw new GroupWakeSuperseded();
     }
@@ -1086,7 +1098,7 @@ export class RemoteGroupMemberCoordinator {
         operation: "startTurn",
         input: {
           threadId: input.threadId,
-          context: input.context,
+          context,
           clientUserMessageId,
           ...(input.imagePaths && input.imagePaths.length > 0
             ? { imagePaths: [...input.imagePaths] }

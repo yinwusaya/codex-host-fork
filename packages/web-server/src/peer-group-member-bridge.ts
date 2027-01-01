@@ -10,14 +10,18 @@ import * as c from "@codexhost/shared-contracts";
 import type { PeerChHostClient } from "./peer-ch-host-client.ts";
 import { peerRejectedProjectlessStart, type PeerHostClient } from "./peer-host-client.ts";
 import type { PeerHostManager } from "./peer-host-manager.ts";
-import { translateThreadLinksForPeer } from "./peer-thread-links.ts";
+import { storePeerGroupUnreadFile, translateGroupTextForPeer } from "./peer-group-unread-file.ts";
 import type { RemotePeerAttachments } from "./remote-peer-attachments.ts";
 import { RpcError } from "./transport.ts";
+import { validateGeneratedGroupImage } from "./web-images.ts";
 
 export interface PeerGroupMemberBridgeDeps {
   readonly peerManager: Pick<PeerHostManager, "client"> &
     Partial<Pick<PeerHostManager, "peerHost" | "nodeIdForHostId" | "peerTokens">>;
-  readonly peerAttachments?: Pick<RemotePeerAttachments, "upload" | "prompt"> | undefined;
+  readonly peerAttachments?:
+    | (Pick<RemotePeerAttachments, "upload" | "prompt"> &
+        Partial<Pick<RemotePeerAttachments, "uploadGroupAttachment">>)
+    | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -97,17 +101,28 @@ const steerDigest = (text: string) => createHash("sha256").update(text).digest("
 
 function extractGroupTurnFinalFromItems(
   items: readonly unknown[],
+  nativeCodex: boolean,
   groupSteerDigests?: readonly string[],
-): { text?: string; commentaryFallback?: string; trailingNoReply?: true } | undefined {
+):
+  | {
+      text?: string;
+      commentaryFallback?: string;
+      trailingNoReply?: true;
+      generatedImages?: string[];
+    }
+  | undefined {
   if (c.hasPrivateGroupInput(items, groupSteerDigests, false, steerDigest)) return {};
 
+  const imageReply = nativeCodex
+    ? c.groupGeneratedImageReply(items, validateGeneratedGroupImage)
+    : undefined;
   let lastFinal: string | undefined;
   let lastUnphased: string | undefined;
   let lastPrimaryNoReply: string | undefined;
   let lastCommentary: string | undefined;
   let trailingNoReply = false;
 
-  for (const item of items) {
+  for (const item of imageReply?.replyItems ?? items) {
     if (!isPlainRecord(item) || item.type !== "agentMessage" || typeof item.text !== "string") {
       continue;
     }
@@ -132,7 +147,11 @@ function extractGroupTurnFinalFromItems(
   }
 
   const primary = lastFinal ?? lastUnphased ?? lastPrimaryNoReply;
-  if (primary === undefined && lastCommentary === undefined && !trailingNoReply) {
+  const silentCommentary =
+    primary === undefined && lastCommentary && c.hasGroupNoReplyDirective(lastCommentary);
+  const generatedImages =
+    !trailingNoReply && !silentCommentary ? (imageReply?.generatedImages ?? []) : [];
+  if (primary === undefined && lastCommentary === undefined && !generatedImages.length) {
     return undefined;
   }
   return {
@@ -141,6 +160,7 @@ function extractGroupTurnFinalFromItems(
       ? { commentaryFallback: lastCommentary }
       : {}),
     ...(trailingNoReply ? { trailingNoReply: true } : {}),
+    ...(generatedImages.length ? { generatedImages } : {}),
   };
 }
 
@@ -1214,6 +1234,7 @@ export async function handlePeerGroupMemberBridgeRequest(
             status === "completed" && hasCompleteItems
               ? extractGroupTurnFinalFromItems(
                   items,
+                  snapshot.thread.modelProvider !== "codexhost",
                   Array.isArray(input.groupSteerDigests)
                     ? input.groupSteerDigests.filter(
                         (value): value is string => typeof value === "string",
@@ -1252,6 +1273,10 @@ export async function handlePeerGroupMemberBridgeRequest(
         await peerHost.request("turn/interrupt", { threadId, turnId });
         return { ok: true, value: { interrupted: true } };
       }
+      case "storeUnreadFile": {
+        const { client } = requireReadyPeer(deps, hostId);
+        return { ok: true, value: await storePeerGroupUnreadFile(input, hostId, client, deps) };
+      }
       case "steerTurn":
       case "startTurn": {
         const threadId = parseOptionalString(input.threadId);
@@ -1264,13 +1289,8 @@ export async function handlePeerGroupMemberBridgeRequest(
           );
         }
         const { client, peerHost } = requireReadyPeer(deps, hostId);
-        const translatedContext = translateThreadLinksForPeer(context, {
-          targetHostId: hostId,
-          targetNodeId: client.manifest?.nodeId,
-          targetPeerNodes: client.manifest?.peerNodes,
-          nodeIdForHostId: (sourceHostId: string) =>
-            deps.peerManager.nodeIdForHostId?.(sourceHostId),
-        });
+        const { peerManager } = deps;
+        const translatedContext = translateGroupTextForPeer(context, hostId, client, peerManager);
 
         let snapshot: c.ClientThreadSnapshot;
         try {

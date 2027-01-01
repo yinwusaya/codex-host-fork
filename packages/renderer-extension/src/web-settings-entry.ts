@@ -8,6 +8,7 @@ import { createConsoleConnectionDiagnostics } from "./console/connection-diagnos
 import consoleComponentsCss from "./console/components.css";
 import receiptCss from "./console/receipt.css";
 import annualReportCss from "./console/annual-report/annual-report.css";
+import shareDialogCss from "./console/annual-report/share-dialog.css";
 import usageCss from "./console/usage/usage.css";
 import { startAgentGroupSync } from "./agent-group-sync.js";
 import { getAgentGroupPreferenceStore } from "./agent-group-preference.js";
@@ -15,6 +16,8 @@ import { installRendererHarnessPreferenceSync } from "./renderer-harness-prefere
 import { installIdleReleasePreferenceSync } from "./renderer-idle-release-preference.js";
 import { createRendererModelClient, type RendererModelClient } from "./renderer-model-client.js";
 import coloredBrandCss from "./renderer-brand-mark.css";
+import { mountDeviceQuota } from "./settings/device-quota.js";
+import deviceQuotaCss from "./settings/device-quota.css";
 import accountsCss from "./settings/accounts.css";
 import delegationCss from "./settings/delegation.css";
 import sponsorEffectsCss from "./settings/sponsor-effects.css";
@@ -29,7 +32,10 @@ import {
   rendererSettingsMessages,
   type RendererSettingsMessages,
 } from "./settings/localization.js";
-import { createDefaultRendererSettingsPages } from "./settings/pages.js";
+import {
+  createDefaultRendererSettingsPages,
+  resolveLegacyRendererSettingsPageId,
+} from "./settings/pages.js";
 import {
   openReleaseAnnouncementDialog,
   type ReleaseAnnouncementDialogHandle,
@@ -47,7 +53,11 @@ import type { CliInstallationCache } from "./settings/cli-installation-cache.js"
 import settingsCss from "./settings/shell.css";
 import tailwindCss from "./settings/tailwind.css";
 import { webRequestManager } from "./web-request-manager.js";
-import { createWebUsageStatisticsSource, webServerCall } from "./web-usage-statistics-source.js";
+import {
+  createWebAnnualReportShareTransport,
+  createWebUsageStatisticsSource,
+  webServerCall,
+} from "./web-usage-statistics-source.js";
 
 /** The Web settings modal supplies padding and width; compact layout follows the page width. */
 const WEB_LAYOUT_CSS = `.settings-page { background: transparent; overflow: visible; container: codexhost-settings-page / inline-size; }
@@ -125,7 +135,7 @@ function getWebSettingsStyleSheet(): CSSStyleSheet {
   if (!cachedSettingsSheet) {
     cachedSettingsSheet = new CSSStyleSheet();
     cachedSettingsSheet.replaceSync(
-      `${tailwindCss}\n${settingsCss}\n${accountsCss}\n${delegationCss}\n${sponsorEffectsCss}\n${aboutPageCss}\n${updatesPageCss}\n${consoleComponentsCss}\n${usageCss}\n${receiptCss}\n${annualReportCss}\n${coloredBrandCss}\n${WEB_LAYOUT_CSS}`,
+      `${tailwindCss}\n${settingsCss}\n${accountsCss}\n${deviceQuotaCss}\n${delegationCss}\n${sponsorEffectsCss}\n${aboutPageCss}\n${updatesPageCss}\n${consoleComponentsCss}\n${usageCss}\n${receiptCss}\n${annualReportCss}\n${shareDialogCss}\n${coloredBrandCss}\n${WEB_LAYOUT_CSS}`,
     );
   }
   return cachedSettingsSheet;
@@ -162,10 +172,13 @@ function mount(pageId: string, host: HTMLElement, options: WebSettingsMountOptio
     listReleaseHistory: (params?: { force?: boolean; limit?: number }) =>
       modelClient.listReleaseHistory?.(params) ??
       Promise.resolve({ releases: [], fetchedAt: null, degraded: true }),
-    startUpdate: (params?: { autoResume?: boolean }) => modelClient.startUpdate(params),
+    startUpdate: (params?: Parameters<RendererModelClient["startUpdate"]>[0]) =>
+      modelClient.startUpdate({ ...params, restartTarget: "web" }),
     readUpdateStatus: () => modelClient.readUpdateStatus(),
     ...(modelClient.restartWhenIdle && {
-      restartWhenIdle: (params?: { autoResume?: boolean }) => modelClient.restartWhenIdle!(params),
+      restartWhenIdle: (
+        params?: Parameters<NonNullable<RendererModelClient["restartWhenIdle"]>>[0],
+      ) => modelClient.restartWhenIdle!({ ...params, restartTarget: "web" }),
     }),
     ...(modelClient.cancelRestartWhenIdle && {
       cancelRestartWhenIdle: () => modelClient.cancelRestartWhenIdle!(),
@@ -189,6 +202,7 @@ function mount(pageId: string, host: HTMLElement, options: WebSettingsMountOptio
     local: (method, params, _hostId, signal) => manager.sendRequest(method, params, signal),
     call: webServerCall,
   });
+  const resolvedPageId = resolveLegacyRendererSettingsPageId(pageId);
   const page = [
     ...createDefaultRendererSettingsPages(
       messages,
@@ -206,11 +220,12 @@ function mount(pageId: string, host: HTMLElement, options: WebSettingsMountOptio
       undefined,
       () => modelClient,
       undefined,
-      undefined,
+      { mountDeviceQuota: mountDeviceQuota(messages, webServerCall) },
       sharedUpdatePageCache,
+      createWebAnnualReportShareTransport(webServerCall),
     ),
     resourcesPage(messages, modelClient),
-  ].find((candidate) => candidate.id === pageId);
+  ].find((candidate) => candidate.id === resolvedPageId);
   if (!page) throw new Error(`Settings page ${pageId} is unavailable`);
 
   host.style.colorScheme = options.colorScheme;
@@ -218,7 +233,7 @@ function mount(pageId: string, host: HTMLElement, options: WebSettingsMountOptio
   shadow.adoptedStyleSheets = [getWebSettingsStyleSheet()];
   const content = document.createElement("div");
   content.className = "settings-page__content";
-  content.dataset.page = pageId;
+  content.dataset.page = resolvedPageId;
   const root = document.createElement("div");
   root.className = "settings-page";
   root.append(content);
@@ -233,6 +248,11 @@ function mount(pageId: string, host: HTMLElement, options: WebSettingsMountOptio
       runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
       ...(options.navigateToPage ? { navigateToPage: options.navigateToPage } : {}),
     });
+    if (pageId === "sponsor" && resolvedPageId === "about") {
+      content
+        .querySelector<HTMLElement>("[data-about-sponsor-section]")
+        ?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+    }
   } catch {
     content.textContent = messages.pageUnavailable;
   }
@@ -332,74 +352,53 @@ function openAnnualReport(
   });
 
   let disposed = false;
-  let colorScheme = options.colorScheme;
-  let inner: AnnualReportOverlayControl | null = null;
-  const prepController = new AbortController();
-  const prepTimer = window.setTimeout(() => prepController.abort(), 350);
-  const pluginsPromise = modelClient?.listHarnessPlugins
-    ? new Promise<Awaited<ReturnType<NonNullable<typeof modelClient.listHarnessPlugins>>> | null>(
-        (resolve) => {
-          const onAbort = (): void => resolve(null);
-          if (prepController.signal.aborted) {
-            resolve(null);
-            return;
-          }
-          prepController.signal.addEventListener("abort", onAbort, { once: true });
-          void modelClient.listHarnessPlugins!().then(
-            (value) => {
-              prepController.signal.removeEventListener("abort", onAbort);
-              resolve(value);
-            },
-            () => {
-              prepController.signal.removeEventListener("abort", onAbort);
-              resolve(null);
-            },
-          );
-        },
-      )
-    : Promise.resolve(null);
+  const harnessNames = new Map<string, string>();
+  const resolvedLocale = resolveRendererSettingsLocale([options.locale]);
+  const localLabel = resolvedLocale === "zh-CN" ? "本机" : "This Machine";
 
-  void Promise.allSettled([usageStatistics.hosts(prepController.signal), pluginsPromise]).then(
-    ([hostsRes, pluginsRes]) => {
-      window.clearTimeout(prepTimer);
-      if (disposed) return;
-
-      const harnessNames = new Map<string, string>();
-      if (pluginsRes.status === "fulfilled" && pluginsRes.value) {
-        for (const plugin of pluginsRes.value.plugins) {
+  // Populate Harness display names asynchronously without delaying initial journal render.
+  if (modelClient?.listHarnessPlugins) {
+    void modelClient
+      .listHarnessPlugins()
+      .then((value) => {
+        if (disposed || !value) return;
+        for (const plugin of value.plugins) {
           harnessNames.set(plugin.id, plugin.name);
         }
-      }
-
-      const remoteHosts = hostsRes.status === "fulfilled" ? hostsRes.value : [];
-      const targets: { hostId: string; label: string }[] = [
-        { hostId: "local", label: "Local" },
-        ...remoteHosts.map((host) => ({ hostId: host.hostId, label: host.label ?? host.hostId })),
-      ];
-
-      inner = openStandaloneAnnualReportDialog({
-        ...(options.year !== undefined ? { year: options.year } : {}),
-        locale: options.locale,
-        ownerDocument: document,
-        colorScheme,
-        request: usageStatistics.request,
-        getTargets: () => targets,
-        harnessName: (id) => harnessNames.get(id) ?? id,
-        ...(options.onClose ? { onClose: options.onClose } : {}),
+      })
+      .catch(() => {
+        // Fall back to Harness IDs when plugin metadata is unavailable.
       });
+  }
+
+  // Open immediately with local-first scanning, then discover SSH / Official Relay / LAN peers
+  // in the background so slow or offline remote nodes never block viewing local data.
+  let inner: AnnualReportOverlayControl | null = openStandaloneAnnualReportDialog({
+    ...(options.year !== undefined ? { year: options.year } : {}),
+    locale: options.locale,
+    ownerDocument: document,
+    colorScheme: options.colorScheme,
+    request: usageStatistics.request,
+    getTargets: () => [{ hostId: "local", label: localLabel }],
+    discoverTargets: async (signal) => {
+      const remoteHosts = await usageStatistics.hosts(signal);
+      return remoteHosts.map((host) => ({
+        hostId: host.hostId,
+        label: host.label ?? host.hostId,
+      }));
     },
-  );
+    shareTransport: createWebAnnualReportShareTransport(webServerCall),
+    harnessName: (id) => harnessNames.get(id) ?? id,
+    ...(options.onClose ? { onClose: options.onClose } : {}),
+  });
 
   return {
     setColorScheme(next) {
-      colorScheme = next;
       inner?.setColorScheme(next);
     },
     dispose() {
       if (disposed) return;
       disposed = true;
-      window.clearTimeout(prepTimer);
-      prepController.abort();
       inner?.dispose();
       inner = null;
     },

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
 import { createPortal } from "react-dom";
-import { useBackDismiss } from "@deepseek-ai/dsh-client-ui-primitives";
+import { IconCloseOutlineRegular, useBackDismiss } from "@deepseek-ai/dsh-client-ui-primitives";
 import type { DesktopScreenshotDisplay } from "@codexhost/shared-contracts/desktop-screenshot";
 import type { PropsLocale } from "@deepseek-ai/dsh-client-ui-slots";
 import {
@@ -635,12 +635,14 @@ export function DesktopScreenshotViewer({
     display === undefined
       ? t("desktop.primary")
       : `${display.name} · ${t(display.isPrimary ? "desktop.display.primary" : "desktop.display.external")}`;
-  // Centered on the rectangle the viewer fills; rotated as a whole for landscape.
+  // Centered on the rectangle the viewer fills, below any desktop title bar;
+  // rotated as a whole for landscape.
+  const visibleHeight = `calc(${String(view.height)}px - var(--screenshot-chrome-top))`;
   const stage = {
     left: view.x + view.width / 2,
-    top: view.y + view.height / 2,
-    width: turned ? view.height : view.width,
-    height: turned ? view.width : view.height,
+    top: `calc(${String(view.y + view.height / 2)}px + var(--screenshot-chrome-top) / 2)`,
+    width: turned ? visibleHeight : view.width,
+    height: turned ? view.width : visibleHeight,
     transform: turned
       ? `translate(-50%, -50%) rotate(${String(rotation)}deg)`
       : "translate(-50%, -50%)",
@@ -689,15 +691,6 @@ export function DesktopScreenshotViewer({
             </>
           ) : (
             <>
-              <button
-                ref={closeRef}
-                type="button"
-                className={css.text}
-                aria-label={t("desktop.close")}
-                onClick={onClose}
-              >
-                ✕
-              </button>
               <span className={css.displayBadge} title={displayLabel}>
                 {displayLabel}
               </span>
@@ -724,6 +717,16 @@ export function DesktopScreenshotViewer({
               </button>
               <button type="button" className={css.text} onClick={() => startEditing("annotate")}>
                 {t("desktop.annotate")}
+              </button>
+              <button
+                ref={closeRef}
+                type="button"
+                className={css.close}
+                aria-label={t("desktop.close")}
+                title={t("desktop.close")}
+                onClick={onClose}
+              >
+                <IconCloseOutlineRegular size={16} />
               </button>
             </>
           )}

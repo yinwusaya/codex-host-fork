@@ -71,6 +71,7 @@ export interface ConsoleUpdateTarget {
   codexhostRunning: boolean;
   dataDirectory?: string;
   restartTarget?: "desktop" | "web";
+  restartDesktopShell?: boolean;
 }
 
 export interface ConsoleUpdates {
@@ -310,7 +311,8 @@ export function createConsoleUpdates(options: CreateConsoleUpdatesOptions): Cons
       ),
       stateDirectory: stateDirectory(),
       dataDirectory: target.dataDirectory ?? dataDirectory(environment),
-      restartTarget: target.restartTarget ?? "desktop",
+      restartTarget: target.restartTarget ?? "web",
+      ...(target.restartDesktopShell ? { restartDesktopShell: true } : {}),
       onPrepared,
     };
     const kind = installationKind(metadata);

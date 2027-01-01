@@ -3,10 +3,16 @@ import type { ChHostClient } from "./ch-host-client.ts";
 import {
   WEB_HANDOFF_PROJECTION,
   WEB_REALTIME_TRANSCRIPT_PROJECTION,
+  type ArtifactStreamEvent,
   type ClientSnapshotOptions,
   type ClientThreadSnapshot,
   type UiCardRecord,
 } from "@codexhost/shared-contracts";
+import {
+  fetchThreadArtifactEvents,
+  syncTurnViewsWithArtifactEvents,
+  type FetchArtifactEventsResult,
+} from "./artifacts/ch-artifacts.ts";
 import { ChThreadView, type ChThread, type ChTurn } from "./ch-thread-view.ts";
 import { fetchThreadUiCards, type FetchThreadUiCardsResult } from "./ch-ui-cards.ts";
 import { threadRolloutPath } from "./codex-rollout-images.ts";
@@ -75,6 +81,7 @@ export class ChThreadHistory extends ChThreadView {
   private readonly prewarmImages:
     ((turns: readonly ChTurn[], rolloutPath?: string) => Promise<void>) | undefined;
   private readonly firstHistory: (() => ClientSnapshotOptions["nativeFirstHistory"]) | undefined;
+  private readonly workspaceForList: ((thread: ChThread) => ChThread) | undefined;
   ownerSnapshot: ClientThreadSnapshot | undefined;
   private lastHeadReadAt = 0;
   private prefetchState: "idle" | "pending" | "done" = "idle";
@@ -90,6 +97,8 @@ export class ChThreadHistory extends ChThreadView {
   private readonly turnPageCursors = new Map<string, string | null>();
   private uiCardsSupported = true;
   private uiCards: readonly UiCardRecord[] = [];
+  private artifactsSupported = true;
+  private artifactEvents: readonly ArtifactStreamEvent[] = [];
 
   constructor(
     private readonly host: ChHostClient,
@@ -108,6 +117,7 @@ export class ChThreadHistory extends ChThreadView {
       retryRealtimeTranscript?: () => void;
       /** Read-time first-turn hint of a just-created official Thread; see `nativeFirstHistory`. */
       firstHistory?: () => ClientSnapshotOptions["nativeFirstHistory"];
+      workspaceForList?: (thread: ChThread) => ChThread;
     },
   ) {
     const pagination = { cursor: null as string | null };
@@ -136,6 +146,7 @@ export class ChThreadHistory extends ChThreadView {
     this.canEditQueueItem = options?.canEditQueueItem;
     this.prewarmImages = options?.prewarmImages;
     this.firstHistory = options?.firstHistory;
+    this.workspaceForList = options?.workspaceForList;
     this.hostThreadId = options?.hostThreadId ?? thread.id;
     this.overrideThreadIdentity = options?.hostThreadId !== undefined;
     this.viewId = thread.id;
@@ -195,7 +206,7 @@ export class ChThreadHistory extends ChThreadView {
   }
 
   private viewThread(thread: ChThread): ChThread {
-    if (!this.overrideThreadIdentity) return thread;
+    if (!this.overrideThreadIdentity) return this.workspaceForList?.(thread) ?? thread;
     if (thread.id !== this.hostThreadId) {
       throw new RpcError("remote/read-failed", "Remote identity mismatch");
     }
@@ -232,6 +243,7 @@ export class ChThreadHistory extends ChThreadView {
   forgetKnownTurns(): void {
     for (const turn of this.thread.turns) delete turn.fingerprint;
     this.uiCardsSupported = true;
+    this.artifactsSupported = true;
     this.invalidateRefresh();
   }
 
@@ -243,6 +255,18 @@ export class ChThreadHistory extends ChThreadView {
       this.uiCards = fetched.cards;
     }
     this.syncUiCards(this.uiCards, this.hasMoreHistory);
+  }
+
+  private applyFetchedArtifactEvents(fetched: FetchArtifactEventsResult): void {
+    if (!fetched.supported) {
+      this.artifactsSupported = false;
+      this.artifactEvents = [];
+    } else if (fetched.events !== undefined) {
+      this.artifactEvents = fetched.events;
+    }
+    this.syncOverlay((log, turns) =>
+      syncTurnViewsWithArtifactEvents(log, turns, this.artifactEvents, this.hasMoreHistory),
+    );
   }
 
   /** Ask the Host to replace completed Turns this window already holds with
@@ -333,7 +357,12 @@ export class ChThreadHistory extends ChThreadView {
    */
   refresh(
     force = false,
-    realtime?: { reset: boolean; realtimeTranscriptChanged?: boolean; uiCardsChanged?: boolean },
+    realtime?: {
+      reset: boolean;
+      realtimeTranscriptChanged?: boolean;
+      uiCardsChanged?: boolean;
+      artifactsChanged?: boolean;
+    },
   ): Promise<void> {
     if (this.refreshing) return this.refreshing;
     const generation = this.refreshGeneration;
@@ -343,6 +372,10 @@ export class ChThreadHistory extends ChThreadView {
         this.host.realtime && this.uiCardsSupported
           ? fetchThreadUiCards(this.host, this.hostThreadId)
           : Promise.resolve({ supported: false, cards: [] });
+      const artifactsPromise: Promise<FetchArtifactEventsResult> =
+        this.host.realtime && this.artifactsSupported
+          ? fetchThreadArtifactEvents(this.host, this.hostThreadId)
+          : Promise.resolve({ supported: false, events: [] });
       const snapshot = this.host.realtime ? await this.snapshot(this.host.realtime) : undefined;
       if (isStale()) return;
       const { thread: rawThread } = snapshot
@@ -389,6 +422,7 @@ export class ChThreadHistory extends ChThreadView {
         !snapshot &&
         !force &&
         !realtime?.uiCardsChanged &&
+        !realtime?.artifactsChanged &&
         this.loaded &&
         Date.now() - this.lastHeadReadAt < 60_000 &&
         thread.updatedAt === this.thread.updatedAt &&
@@ -504,10 +538,14 @@ export class ChThreadHistory extends ChThreadView {
           },
         };
       }
-      const fetchedUiCards = await uiCardsPromise;
+      const [fetchedUiCards, fetchedArtifacts] = await Promise.all([
+        uiCardsPromise,
+        artifactsPromise,
+      ]);
       if (isStale()) return;
       this.ensureCurrent();
       this.applyFetchedUiCards(fetchedUiCards);
+      this.applyFetchedArtifactEvents(fetchedArtifacts);
       this.publishRealtimeTranscript();
       this.commands.update(snapshot, this.thread.turns);
       this.lastHeadReadAt = Date.now();
@@ -566,6 +604,11 @@ export class ChThreadHistory extends ChThreadView {
       this.pagination.cursor = page.nextCursor;
       if (this.uiCards.length > 0) {
         this.syncUiCards(this.uiCards, this.hasMoreHistory);
+      }
+      if (this.artifactEvents.length > 0) {
+        this.syncOverlay((log, turns) =>
+          syncTurnViewsWithArtifactEvents(log, turns, this.artifactEvents, this.hasMoreHistory),
+        );
       }
       this.publishRealtimeTranscript();
     })().finally(() => {

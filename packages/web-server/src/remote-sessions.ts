@@ -160,6 +160,7 @@ import {
   peerThreadRow,
   remoteSessionId,
   remoteSessionIdentity,
+  shouldFetchRemoteUsage,
 } from "./remote-session-helpers.ts";
 
 export { remoteSessionId, remoteSessionIdentity };
@@ -2936,6 +2937,9 @@ export class RemoteSessions {
       entry.online && this.peerAttachmentsSupported(entry.identity.hostId);
     const workspaceFilesSupported =
       entry.online && this.peerWorkspaceFilesSupported(entry.identity.hostId);
+    const homeDir = workspaceFilesSupported
+      ? this.peerEndpoint(entry.identity.hostId)?.manifest?.homeDir
+      : undefined;
     const officePreviewSupported =
       entry.online && this.peerOfficePreviewSupported(entry.identity.hostId);
     const nativeDiscovery =
@@ -2969,6 +2973,7 @@ export class RemoteSessions {
             ...(host?.color !== undefined ? { color: host.color } : {}),
             filePreview: attachmentsSupported,
             workspaceFiles: workspaceFilesSupported,
+            ...(homeDir ? { homeDir } : {}),
             officePreview: officePreviewSupported,
           },
           ...(harnessIdentity ? { harnessIdentity } : {}),
@@ -3929,16 +3934,9 @@ export class RemoteSessions {
   ): void {
     const updatedAt = view.thread.updatedAt;
     const lastTurnId = view.thread.turns.at(-1)?.id;
-    const previous = entry.usageRequest;
-    if (
-      previous?.view === view &&
-      (previous.pending ||
-        (!force &&
-          previous.updatedAt === updatedAt &&
-          previous.lastTurnId === lastTurnId &&
-          Date.now() < previous.retryAt))
-    ) {
-      if (force && previous.pending) previous.dirty = true;
+    const decision = shouldFetchRemoteUsage(entry, view, updatedAt, lastTurnId, force);
+    if (decision !== "fetch") {
+      if (decision === "defer" && entry.usageRequest) entry.usageRequest.dirty = true;
       return;
     }
     const request: NonNullable<Entry["usageRequest"]> = {

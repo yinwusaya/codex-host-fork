@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { discoverHostClientChannel, isHostClientChannelOnline } from "@codexhost/desktop-control";
 import { AppServerHost } from "./app-server-host.js";
+import { DesktopProjectSync } from "./desktop-project-sync.js";
 import { createProductionExternalThreadStore } from "./external-thread-repository.js";
 import { installedHarnessPluginOptions } from "./installed-harness-plugins.js";
 import { hasLauncherManagedUpdateRuntime, prepareDelegationRuntime } from "./run-host-runtime.js";
@@ -27,6 +28,7 @@ import { watchRemoteListenerSupervisor } from "./remote-listener-supervisor.js";
 import { ModelPriceCatalog, defaultModelPriceDirectory } from "./model-prices.js";
 import { AnnualReportService } from "./annual-report.js";
 import { UsageStatistics } from "./usage-statistics.js";
+import { disposeVoiceLocalModelManagers } from "./voice-local-model.js";
 import {
   createRemoteControlAppServerPlan,
   publishRemoteControlAppServerDescriptor,
@@ -201,7 +203,14 @@ export async function runSharedHostService(
         );
         // One Account snapshot cache: the forced refresh of any connection notifies every other.
         const accountInspections = new HarnessAccountInspectionCache();
+        const projectSync =
+          hostEnvironment.CODEXHOST_REMOTE_SSH_MANAGED !== "1"
+            ? new DesktopProjectSync(hostEnvironment, env.CODEXHOST_DATA_DIR, () =>
+                host.clientEvents.projectsChanged(),
+              )
+            : undefined;
         const host = new AppServerHost({
+          projectSync,
           watchRebindRegistry: registry,
           stockCodexPath: values["stock-codex"] ?? "",
           arguments: [],
@@ -274,10 +283,12 @@ export async function runSharedHostService(
           host.beginShutdown();
           for (const desktop of desktops) desktop.beginShutdown();
         };
-        const closeAll = () => {
+        const closeAll = async (): Promise<void> => {
+          // Close listeners first so shutdown does not wait on child teardown.
           for (const desktop of desktops) desktop.close();
           host.close();
           owner.close();
+          await disposeVoiceLocalModelManagers();
         };
         const stop = async (stopOptions?: { reason?: string }) => {
           if (stopping) return;
@@ -313,13 +324,14 @@ export async function runSharedHostService(
                 );
               });
           }
-          closeAll();
+          await closeAll();
         };
         const onSignal = () => {
           void stop();
         };
         void running.catch(onSignal);
         const desktopOptions = {
+          projectSync,
           environment: hostEnvironment,
           runtimeUrl,
           stockCodex: values["stock-codex"] ?? "",
@@ -327,6 +339,7 @@ export async function runSharedHostService(
           owner,
           sharedExternalStoreOwner: host.sharedExternalStoreOwner(),
           delegatedThreadActivity,
+          sharedArtifacts: host.artifacts,
           hostExtensions: host.hostExtensions,
           store,
           prices,
@@ -414,7 +427,7 @@ export async function runSharedHostService(
           process.removeListener("SIGTERM", onSignal);
           process.removeListener("SIGINT", onSignal);
           stopping = true;
-          closeAll();
+          await closeAll();
           await Promise.allSettled([channel?.close(), console?.close(), remoteListener?.close()]);
           try {
             await running;

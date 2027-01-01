@@ -59,6 +59,10 @@ export interface SessionListMetadata {
   readonly lastPromptAt: number | null;
   /** When false, hide this Session from regular sidebar lists unless pinned or opened directly. */
   readonly showInSidebar?: boolean | undefined;
+  /** A working directory allocated for this Session is not a project. */
+  readonly projectless?: boolean | undefined;
+  /** Null means an assigned project has no known root. Older servers omit this field. */
+  readonly projectPath?: string | null | undefined;
   /** Originating scheduled run metadata for schedule-created Sessions. */
   readonly scheduleRef?:
     | {
@@ -173,12 +177,16 @@ export interface ModelProviderGroup {
   readonly models: readonly ModelCatalogModel[];
 }
 
+export type ModelCatalogSetupReason =
+  "authenticationRequired" | "configurationRequired" | "credentialAccessRequired";
+
 /** One provider whose model catalog lookup failed. */
 export interface ModelCatalogFailure {
   readonly id: string;
   readonly name: string;
   readonly message: string;
   readonly credentialAccessRequired?: true;
+  readonly setupReason?: ModelCatalogSetupReason;
 }
 
 /** One supported Harness plugin that is currently not installed on the Host. */

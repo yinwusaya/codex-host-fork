@@ -14,9 +14,10 @@ import type { SshAskpassBroker, SshAskpassSession } from "./peer-ssh-askpass.ts"
 import { expandSshHomePath } from "./peer-ssh-config.ts";
 import { parsePeerUrl } from "./peer-host-store.ts";
 import {
-  buildRemoteHandshakeCommand,
-  buildRemoteInstallCommand,
-  buildRemoteUpgradeCommand,
+  buildRemoteHandshakeScript,
+  buildRemoteInstallScript,
+  buildRemoteUpgradeScript,
+  REMOTE_SCRIPT_COMMAND,
   parseMarkerValue,
   posixShellQuote,
   SSH_INSTALL_VERSION_MARKER,
@@ -28,9 +29,9 @@ import {
 import { RpcError } from "./transport.ts";
 
 export {
-  buildRemoteHandshakeCommand,
-  buildRemoteInstallCommand,
-  buildRemoteUpgradeCommand,
+  buildRemoteHandshakeScript,
+  buildRemoteInstallScript,
+  buildRemoteUpgradeScript,
   posixShellQuote,
 };
 export const SSH_HANDSHAKE_MARKER = "__CODEXHOST_SSH_HANDSHAKE__=";
@@ -542,7 +543,7 @@ export async function runSshHandshake(
       }),
       "--",
       sshDestination(safe),
-      buildRemoteHandshakeCommand(safe.remoteDataDir),
+      REMOTE_SCRIPT_COMMAND,
     ];
 
     const env: NodeJS.ProcessEnv = {
@@ -551,6 +552,7 @@ export async function runSshHandshake(
     };
 
     const result = await execChild(options.sshBinary ?? "ssh", args, {
+      stdinText: buildRemoteHandshakeScript(safe.remoteDataDir),
       env,
       timeoutMs:
         options.timeoutMs ??
@@ -833,10 +835,11 @@ export async function installRemoteCodexhost(
       }),
       "--",
       sshDestination(safe),
-      buildRemoteInstallCommand(version),
+      REMOTE_SCRIPT_COMMAND,
     ];
 
     const result = await execChild(options.sshBinary ?? "ssh", args, {
+      stdinText: buildRemoteInstallScript(version),
       env: { ...process.env, ...askpassSession.env() },
       timeoutMs: INSTALL_TIMEOUT_MS,
       signal: options.signal,
@@ -855,6 +858,9 @@ export async function installRemoteCodexhost(
         interactive: true,
       });
       return { ok: false, message: failure.error };
+    }
+    if (!result.stdout.includes(SSH_INSTALL_VERSION_MARKER)) {
+      return { ok: false, message: SCRIPT_NOT_RUN_MESSAGE };
     }
 
     const installedVersion = parseMarkerValue(result.stdout, SSH_INSTALL_VERSION_MARKER);
@@ -926,10 +932,11 @@ export async function upgradeRemoteCodexhost(
       }),
       "--",
       sshDestination(safe),
-      buildRemoteUpgradeCommand(version, safe.remoteDataDir),
+      REMOTE_SCRIPT_COMMAND,
     ];
 
     const result = await execChild(options.sshBinary ?? "ssh", args, {
+      stdinText: buildRemoteUpgradeScript(version, safe.remoteDataDir),
       env: { ...process.env, ...(askpassSession ? askpassSession.env() : {}) },
       timeoutMs: INSTALL_TIMEOUT_MS,
       signal: options.signal,
@@ -959,6 +966,9 @@ export async function upgradeRemoteCodexhost(
       });
       return { ok: false, errorCode: failure.errorCode, message: failure.error };
     }
+    if (!result.stdout.includes(SSH_INSTALL_VERSION_MARKER)) {
+      return { ok: false, errorCode: "remote/ssh-failed", message: SCRIPT_NOT_RUN_MESSAGE };
+    }
 
     const installedVersion = parseMarkerValue(result.stdout, SSH_INSTALL_VERSION_MARKER);
     const restarted = result.stdout.includes(SSH_UPGRADE_RESTARTED_MARKER);
@@ -975,6 +985,10 @@ export async function upgradeRemoteCodexhost(
     askpassSession?.close();
   }
 }
+
+/** `StdinNull yes` in the user's SSH config leaves `sh -s` without a script, and it exits with 0. */
+const SCRIPT_NOT_RUN_MESSAGE =
+  "The remote host did not run the setup script; check that the SSH config does not set StdinNull";
 
 /** Allocate an ephemeral free TCP port on `127.0.0.1`. */
 export async function allocateFreeLoopbackPort(): Promise<number> {
@@ -1031,7 +1045,7 @@ export interface SshTunnelOptions extends SshRuntimeOverrides {
  */
 export class SshTunnel {
   private child: ChildProcess | undefined;
-  private activePort: number | undefined;
+  private active: { port: number; controller: AbortController } | undefined;
   private activeAskpass: SshAskpassSession | undefined;
   private connectInFlight: Promise<number> | undefined;
   private closed = false;
@@ -1056,11 +1070,18 @@ export class SshTunnel {
     ) {
       return undefined;
     }
-    return this.activePort;
+    return this.active?.port;
+  }
+
+  /** A new forwarding process can reuse the same port after reconnecting. */
+  liveSignal(): AbortSignal | undefined {
+    return this.livePort() === undefined ? undefined : this.active?.controller.signal;
   }
 
   private stopCurrentChild(): void {
-    this.activePort = undefined;
+    const active = this.active;
+    this.active = undefined;
+    active?.controller.abort();
     const askpass = this.activeAskpass;
     this.activeAskpass = undefined;
     askpass?.close();
@@ -1183,12 +1204,13 @@ export class SshTunnel {
         exitCode = code;
         exited = true;
         if (this.child === child) {
-          const wasActive = this.activePort !== undefined;
+          const active = this.active;
           this.child = undefined;
-          this.activePort = undefined;
+          this.active = undefined;
+          active?.controller.abort();
           askpassSession?.close();
           if (this.activeAskpass === askpassSession) this.activeAskpass = undefined;
-          if (wasActive && !this.closed) {
+          if (active && !this.closed) {
             this.options.onDisconnect?.(firstSanitizedLine(stderr, "SSH tunnel disconnected"));
           }
         }
@@ -1217,7 +1239,7 @@ export class SshTunnel {
         // Tunnel is up; close askpass session so no one-time token or password lingers.
         askpassSession?.close();
         if (this.activeAskpass === askpassSession) this.activeAskpass = undefined;
-        this.activePort = localPort;
+        this.active = { port: localPort, controller: new AbortController() };
         return localPort;
       }
 

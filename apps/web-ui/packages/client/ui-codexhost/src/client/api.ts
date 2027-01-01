@@ -24,6 +24,11 @@ import {
   VOICE_CONFIG_GET_METHOD,
   VOICE_CONFIG_SET_METHOD,
   VOICE_PREPARE_METHOD,
+  VOICE_INPUT_BUTTON_SET_METHOD,
+  VOICE_LOCAL_MODEL_STATUS_METHOD,
+  VOICE_LOCAL_MODEL_DOWNLOAD_METHOD,
+  VOICE_LOCAL_MODEL_CANCEL_METHOD,
+  VOICE_LOCAL_MODEL_REMOVE_METHOD,
 } from "@codexhost/shared-contracts/constants";
 import type {
   AnnualReportPromptGetParams,
@@ -58,6 +63,8 @@ import type {
   RelayMigrateToV2Params,
   RelayMigrateToV2Result,
   RemotePeerAddParams,
+  RemotePeerBindAccountParams,
+  RemotePeerBindAccountResult,
   RemotePeerCreateDirResult,
   RemotePeerCreateWorkspaceParams,
   RemotePeerDeleteWorkspaceParams,
@@ -89,6 +96,7 @@ import type {
   UpdateCheckResult,
   VoiceConfigSnapshot,
   VoiceConfigUpdateParams,
+  VoiceLocalModelStatus,
   VoiceStatusResult,
   VoiceTranscribeResult,
   WebAccessRouteKind,
@@ -100,6 +108,7 @@ import type {
   WebRelayV2Node,
   WebTailscaleState,
   WebThreadMarkdownResult,
+  WebThreadTreeAttachResult,
   WebThreadTreeDetachResult,
 } from "@codexhost/shared-contracts";
 
@@ -186,6 +195,7 @@ export class HostRpcError extends Error {
   constructor(
     message: string,
     readonly code?: number,
+    readonly data?: unknown,
   ) {
     super(message);
   }
@@ -257,12 +267,12 @@ async function fetchHostRpc<T>(
   const response = await fetch("api/ch/v1/rpc", init);
   let reply: {
     result?: T;
-    error?: { code?: number; message?: string };
+    error?: { code?: number; message?: string; data?: unknown };
   } | null = null;
   try {
     reply = (await response.json()) as {
       result?: T;
-      error?: { code?: number; message?: string };
+      error?: { code?: number; message?: string; data?: unknown };
     };
   } catch {
     reply = null;
@@ -271,6 +281,7 @@ async function fetchHostRpc<T>(
     throw new HostRpcError(
       reply?.error?.message ?? (response.ok ? failureMessage : `HTTP ${String(response.status)}`),
       typeof reply?.error?.code === "number" ? reply.error.code : undefined,
+      reply?.error?.data,
     );
   }
   return reply.result as T;
@@ -638,11 +649,165 @@ function notifyVoiceStatusChanged(): void {
   }
 }
 
+const LOCAL_MODEL_BUSY_STATES = new Set<VoiceLocalModelStatus["state"]>([
+  "downloading",
+  "cancelling",
+  "removing",
+]);
+const LOCAL_MODEL_POLL_MS = 2_000;
+const LOCAL_MODEL_POLL_MAX_TICKS = 900;
+const LOCAL_MODEL_POLL_MAX_FAILURES = 10;
+/** After repeated poll failures, wait this long before resuming status checks. */
+const LOCAL_MODEL_POLL_RESUME_MS = 30_000;
+let localModelPollTimer: ReturnType<typeof setInterval> | null = null;
+let localModelPollResumeTimer: ReturnType<typeof setTimeout> | null = null;
+let localModelPollFailures = 0;
+let localModelPollTicks = 0;
+/** True while a busy local model task is being watched (even during a paused poll). */
+let localModelTracking = false;
+
+function clearLocalModelResumeTimer(): void {
+  if (localModelPollResumeTimer !== null) {
+    clearTimeout(localModelPollResumeTimer);
+    localModelPollResumeTimer = null;
+  }
+}
+
+/**
+ * Stop watching the local model task. Used when the task settles or the page
+ * is hidden; a paused poll resumes through the resume timer or `online`.
+ */
+function stopLocalModelPoll(): void {
+  if (localModelPollTimer !== null) {
+    clearInterval(localModelPollTimer);
+    localModelPollTimer = null;
+  }
+  clearLocalModelResumeTimer();
+  localModelTracking = false;
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("pagehide", stopLocalModelPoll);
+  window.addEventListener("online", () => {
+    if (!localModelTracking) return;
+    if (localModelPollTimer !== null) {
+      localModelPollFailures = 0;
+      return;
+    }
+    clearLocalModelResumeTimer();
+    resumeLocalModelTracking();
+  });
+}
+
+function startLocalModelPoll(): void {
+  if (!localModelTracking || localModelPollTimer !== null) return;
+  clearLocalModelResumeTimer();
+  localModelPollTimer = setInterval(() => {
+    localModelPollTicks += 1;
+    if (localModelPollTicks > LOCAL_MODEL_POLL_MAX_TICKS) {
+      stopLocalModelPoll();
+      notifyVoiceStatusChanged();
+      return;
+    }
+    void call<VoiceLocalModelStatus>(VOICE_LOCAL_MODEL_STATUS_METHOD, {}).then(
+      (next) => {
+        localModelPollFailures = 0;
+        if (LOCAL_MODEL_BUSY_STATES.has(next.state)) return;
+        stopLocalModelPoll();
+        notifyVoiceStatusChanged();
+      },
+      () => {
+        localModelPollFailures += 1;
+        if (localModelPollFailures < LOCAL_MODEL_POLL_MAX_FAILURES) return;
+        // Keep tracking: pause the fast poll and retry later so a download that
+        // settles while the connection is down still refreshes the cached status.
+        if (localModelPollTimer !== null) {
+          clearInterval(localModelPollTimer);
+          localModelPollTimer = null;
+        }
+        scheduleLocalModelResume();
+      },
+    );
+  }, LOCAL_MODEL_POLL_MS);
+}
+
+function scheduleLocalModelResume(): void {
+  if (localModelPollResumeTimer !== null || !localModelTracking) return;
+  localModelPollResumeTimer = setTimeout(() => {
+    localModelPollResumeTimer = null;
+    resumeLocalModelTracking();
+  }, LOCAL_MODEL_POLL_RESUME_MS);
+}
+
+/**
+ * Re-check a tracked local model task after a pause or reconnect. The task may
+ * have settled while unreachable, so one status call decides whether to keep
+ * polling or refresh the cached voice status.
+ */
+function resumeLocalModelTracking(): void {
+  if (localModelPollTimer !== null || !localModelTracking) return;
+  void call<VoiceLocalModelStatus>(VOICE_LOCAL_MODEL_STATUS_METHOD, {}).then(
+    (next) => {
+      localModelPollFailures = 0;
+      localModelPollTicks = 0;
+      if (!LOCAL_MODEL_BUSY_STATES.has(next.state)) {
+        localModelTracking = false;
+        clearLocalModelResumeTimer();
+        notifyVoiceStatusChanged();
+        return;
+      }
+      startLocalModelPoll();
+    },
+    () => {
+      scheduleLocalModelResume();
+    },
+  );
+}
+
+/**
+ * Keep watching a local model task after the settings panel unmounts so the
+ * cached voice status refreshes when the download or removal settles.
+ */
+function trackLocalModel(initial: VoiceLocalModelStatus): VoiceLocalModelStatus {
+  if (!LOCAL_MODEL_BUSY_STATES.has(initial.state)) {
+    stopLocalModelPoll();
+    notifyVoiceStatusChanged();
+    return initial;
+  }
+  localModelTracking = true;
+  if (localModelPollTimer === null) {
+    localModelPollFailures = 0;
+    localModelPollTicks = 0;
+    startLocalModelPoll();
+  }
+  return initial;
+}
+
 export const voiceApi = {
   status: async (): Promise<VoiceStatusResult> =>
     call<VoiceStatusResult>("codexhost/voice/status", { includeAudioFormat: true }),
   getConfig: async (): Promise<VoiceConfigSnapshot> =>
     call<VoiceConfigSnapshot>(VOICE_CONFIG_GET_METHOD, {}),
+  setInputButtonHidden: async (hidden: boolean): Promise<VoiceConfigSnapshot> => {
+    const saved = await call<VoiceConfigSnapshot>(VOICE_INPUT_BUTTON_SET_METHOD, { hidden });
+    notifyVoiceStatusChanged();
+    return saved;
+  },
+  localModel: {
+    status: async (): Promise<VoiceLocalModelStatus> => {
+      const status = await call<VoiceLocalModelStatus>(VOICE_LOCAL_MODEL_STATUS_METHOD, {});
+      if (LOCAL_MODEL_BUSY_STATES.has(status.state) && localModelPollTimer === null) {
+        trackLocalModel(status);
+      }
+      return status;
+    },
+    download: async (): Promise<VoiceLocalModelStatus> =>
+      trackLocalModel(await call<VoiceLocalModelStatus>(VOICE_LOCAL_MODEL_DOWNLOAD_METHOD, {})),
+    cancel: async (): Promise<VoiceLocalModelStatus> =>
+      trackLocalModel(await call<VoiceLocalModelStatus>(VOICE_LOCAL_MODEL_CANCEL_METHOD, {})),
+    remove: async (): Promise<VoiceLocalModelStatus> =>
+      trackLocalModel(await call<VoiceLocalModelStatus>(VOICE_LOCAL_MODEL_REMOVE_METHOD, {})),
+  },
   setConfig: async (input: VoiceConfigUpdateParams): Promise<VoiceConfigSnapshot> => {
     const saved = await call<VoiceConfigSnapshot>(
       VOICE_CONFIG_SET_METHOD,
@@ -902,6 +1067,9 @@ export const accessTokenApi = {
   revokeProjectLink: async (id: string): Promise<void> => {
     await call("codexhost/projectLinkRevoke", { id });
   },
+  setProjectLinkRoute: async (route: WebAccessRouteKind | null): Promise<void> => {
+    await call("codexhost/projectSharingSet", { route });
+  },
   setProjectSharing: async (enabled: boolean): Promise<void> => {
     await call("codexhost/projectSharingSet", { enabled });
   },
@@ -922,11 +1090,14 @@ export const accessTokenApi = {
     call<WebBackgroundState["autostart"]>("codexhost/autostartSet", { enabled }),
   serve: async (enabled: boolean): Promise<{ state: WebTailscaleState; error?: string }> =>
     call<{ state: WebTailscaleState; error?: string }>("codexhost/tailscaleServeSet", { enabled }),
-  get: async (): Promise<WebAccessState> => call<WebAccessState>("codexhost/accessTokenGet", {}),
+  get: async (): Promise<WebAccessState> =>
+    call<WebAccessState>("codexhost/accessTokenGet", { includeProjectLinkRoute: true }),
   activeRoutes: (signal: AbortSignal) =>
     call<WebAccessRouteKind[]>("codexhost/accessRoutesGet", {}, { signal }),
   regenerate: async (): Promise<WebAccessState> => {
-    const next = await call<WebAccessState>("codexhost/accessTokenRegenerate", {});
+    const next = await call<WebAccessState>("codexhost/accessTokenRegenerate", {
+      includeProjectLinkRoute: true,
+    });
     const relayV2 = getRelayV2Global();
     if (
       typeof next.secret === "string" &&
@@ -1015,8 +1186,12 @@ export const threadMarkdownApi = {
     }),
 };
 
-/** Detach a delegated child Thread from its parent so it stands as a top-level root. */
+/** Attach or detach a Thread's parent in the sidebar tree. */
 export const threadTreeApi = {
+  attachParent: (sessionId: string, parentSessionId: string): Promise<WebThreadTreeAttachResult> =>
+    call<WebThreadTreeAttachResult>("codexhost/attachThreadParent", {
+      request: { sessionId, parentSessionId },
+    }),
   detachParent: (sessionId: string): Promise<WebThreadTreeDetachResult> =>
     call<WebThreadTreeDetachResult>("codexhost/detachThreadParent", {
       request: { sessionId },
@@ -1225,6 +1400,16 @@ export const remotePeersApi = {
     call<RemotePeerPairingReport>(REMOTE_PEERS_METHODS.syncLinks, input),
   enableRelay: async (input: RemotePeerEnableRelayParams): Promise<RemotePeerEnableRelayResult> =>
     call<RemotePeerEnableRelayResult>(REMOTE_PEERS_METHODS.enableRelay, input),
+  bindAccount: async (
+    input: RemotePeerBindAccountParams,
+    signal?: AbortSignal,
+  ): Promise<RemotePeerBindAccountResult> => {
+    const timeout = AbortSignal.timeout(60_000);
+    return call<RemotePeerBindAccountResult>(REMOTE_PEERS_METHODS.bindAccount, input, {
+      keepalive: input.action === "cancel",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+  },
   listSshConfigHosts: async () =>
     parseSshListConfigHostsResult(await call<unknown>(REMOTE_PEER_SSH_METHODS.listConfigHosts, {})),
   testSsh: async (input: RemotePeerSshConnectParams) =>

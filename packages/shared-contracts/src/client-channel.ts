@@ -2,9 +2,11 @@ import {
   HARNESS_ENABLEMENT_GET_METHOD,
   HARNESS_ENABLEMENT_SET_METHOD,
 } from "./harness-enablement.js";
+import { NETWORK_PROXY_RPC_METHODS } from "./network-proxy.js";
 import { STORAGE_RPC_METHODS } from "./worktree-storage.js";
 import { SCHEDULES_RPC_METHODS } from "./schedules-pure.js";
 import { UI_CARDS_CAPABILITY, UI_CARDS_RPC_METHODS, uiCardIdSchema } from "./ui-cards.js";
+import { ARTIFACTS_CAPABILITY, ARTIFACTS_RPC_METHODS, artifactIdSchema } from "./artifacts.js";
 import { jsonObjectSchema } from "./json-value.js";
 import { z } from "zod";
 import { RELATED_THREADS_HOST_READ_METHOD, relatedThreadKindSchema } from "./related-threads.js";
@@ -78,7 +80,16 @@ import {
 
 import { NATIVE_CODEX_GOAL_METHOD } from "./native-codex-goal.js";
 import { COMPOSER_SUGGESTION_METHOD, composerSuggestionSchema } from "./composer-suggestion.js";
-import { VOICE_CONFIG_GET_METHOD, VOICE_CONFIG_SET_METHOD, VOICE_PREPARE_METHOD } from "./voice.js";
+import {
+  VOICE_CONFIG_GET_METHOD,
+  VOICE_CONFIG_SET_METHOD,
+  VOICE_INPUT_BUTTON_SET_METHOD,
+  VOICE_LOCAL_MODEL_CANCEL_METHOD,
+  VOICE_LOCAL_MODEL_DOWNLOAD_METHOD,
+  VOICE_LOCAL_MODEL_REMOVE_METHOD,
+  VOICE_LOCAL_MODEL_STATUS_METHOD,
+  VOICE_PREPARE_METHOD,
+} from "./voice.js";
 import {
   EXTENSION_AUTO_STAR_GET_METHOD,
   EXTENSION_AUTO_STAR_SET_METHOD,
@@ -125,6 +136,7 @@ export const THREAD_SECTION_CAPABILITY = "threadSectionsV1";
 export const GROUP_ROOMS_CAPABILITY = "groupRoomsV1";
 export const SCHEDULES_CAPABILITY = "schedulesV1";
 export { UI_CARDS_CAPABILITY };
+export { ARTIFACTS_CAPABILITY };
 export const AGENT_ROLES_CAPABILITY = "agentRolesV1";
 export const GROUP_TURN_NOTIFICATIONS_CAPABILITY = "groupTurnNotificationsV1";
 export const HARNESS_ACCOUNTS_CHANGED_CAPABILITY = "harnessAccountsChangedV1";
@@ -268,11 +280,17 @@ export const CLIENT_CHANNEL_METHODS = [
   GROUP_RECORD_INTERACTION_ANSWER_METHOD,
   ...SCHEDULES_RPC_METHODS,
   ...UI_CARDS_RPC_METHODS,
+  ...ARTIFACTS_RPC_METHODS,
   "codexhost/voice/status",
   VOICE_PREPARE_METHOD,
   "codexhost/voice/transcribe",
   VOICE_CONFIG_GET_METHOD,
   VOICE_CONFIG_SET_METHOD,
+  VOICE_INPUT_BUTTON_SET_METHOD,
+  VOICE_LOCAL_MODEL_STATUS_METHOD,
+  VOICE_LOCAL_MODEL_DOWNLOAD_METHOD,
+  VOICE_LOCAL_MODEL_CANCEL_METHOD,
+  VOICE_LOCAL_MODEL_REMOVE_METHOD,
   WORKTREE_INSPECT_METHOD,
   WORKTREE_CREATE_METHOD,
   "codexhost/harness/display-settings/get",
@@ -324,6 +342,7 @@ export const CLIENT_CHANNEL_METHODS = [
   "project/delete",
   "project/move",
   "codexhost/thread/tree/read",
+  "codexhost/thread/tree/attach",
   "codexhost/thread/tree/detach",
   "codexhost/thread/pins/list",
   "codexhost/thread/sections/list",
@@ -410,6 +429,7 @@ export const CLIENT_CHANNEL_METHODS = [
   "codexhost/sessions/loaded/list",
   SIDEBAR_BROWSER_CONTROL_METHOD,
   ...STORAGE_RPC_METHODS,
+  ...NETWORK_PROXY_RPC_METHODS,
 ] as const;
 /** Native custom sections in the order returned by the official app-server. */
 export const clientThreadSectionsSchema = z.object({
@@ -471,6 +491,26 @@ export const clientThreadTreeSchema = z
   })
   .strict();
 export type ClientThreadTree = z.infer<typeof clientThreadTreeSchema>;
+
+export const THREAD_TREE_ATTACH_METHOD = "codexhost/thread/tree/attach";
+
+export const clientThreadTreeAttachParamsSchema = z
+  .strictObject({
+    threadId: hostThreadIdSchema,
+    parentThreadId: hostThreadIdSchema,
+  })
+  .refine((value) => value.threadId !== value.parentThreadId, {
+    path: ["parentThreadId"],
+    message: "A Thread cannot be attached under itself",
+  });
+export type ClientThreadTreeAttachParams = z.infer<typeof clientThreadTreeAttachParamsSchema>;
+
+export const clientThreadTreeAttachResultSchema = z.strictObject({
+  attached: z.boolean(),
+  parentThreadId: hostThreadIdSchema,
+  previousParentThreadId: hostThreadIdSchema.nullable(),
+});
+export type ClientThreadTreeAttachResult = z.infer<typeof clientThreadTreeAttachResultSchema>;
 
 export const THREAD_TREE_DETACH_METHOD = "codexhost/thread/tree/detach";
 
@@ -569,6 +609,13 @@ export const clientChannelEventSchema = z.discriminatedUnion("type", [
     type: z.literal("ui-cards-changed"),
     cursor: clientChannelCursorSchema,
     cardId: uiCardIdSchema.optional(),
+    threadId: z.string().min(1).optional(),
+    roomId: z.string().min(1).optional(),
+  }),
+  z.object({
+    type: z.literal("artifacts-changed"),
+    cursor: clientChannelCursorSchema,
+    artifactId: artifactIdSchema.optional(),
     threadId: z.string().min(1).optional(),
     roomId: z.string().min(1).optional(),
   }),

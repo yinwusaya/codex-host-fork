@@ -64,6 +64,7 @@ describe("Linux glibc release baseline", () => {
       path.join("/package", "bin/codexhost"),
       path.join("/package", "libexec/codexhost-shim"),
       path.join("/package", "libexec/codexhost-updater"),
+      path.join("/package", "libexec/codexhost-chrome-host"),
     ]);
   });
 

@@ -4,6 +4,7 @@ import type { GroupRoom } from "@codexhost/shared-contracts";
 import type { TranslateNS } from "@deepseek-ai/dsh-client-ui-slots";
 import {
   classifyLinkPath,
+  IconBrowseOutlineMedium,
   IconDownloadOutlineMedium,
   IconFolderOpenOutlineMedium,
   IconLinkOutlineMedium,
@@ -35,6 +36,7 @@ import css from "./GroupChatPage.module.css";
 
 export interface GroupPreviewImageState {
   readonly url?: string | undefined;
+  readonly thumbnailSrc?: string | undefined;
   readonly rpcSource?: GroupAttachmentImageSource | undefined;
   readonly name: string;
   readonly galleryKey?: string | undefined;
@@ -68,6 +70,7 @@ export function GroupImageLightbox({
     <ImageLightbox
       open={image !== null}
       src={resolvedUrl ?? ""}
+      thumbnailSrc={image?.thumbnailSrc}
       alt={image?.name ?? ""}
       labels={{
         dialog: image?.name ?? closeLabel,
@@ -103,6 +106,7 @@ export function GroupLinkMenu({
   onPreviewImage,
   onOpenFileBypassLightbox,
   onOpenExternalLink,
+  onOpenLinkInSidebar,
   onCopyText,
   t,
 }: {
@@ -116,6 +120,7 @@ export function GroupLinkMenu({
   readonly onPreviewImage: (image: GroupPreviewImageState) => void;
   readonly onOpenFileBypassLightbox: (path: string, options?: GroupOpenFileOptions) => void;
   readonly onOpenExternalLink: (href: string) => void;
+  readonly onOpenLinkInSidebar?: ((href: string) => void) | undefined;
   readonly onCopyText: (value: string, successText?: string) => void;
   readonly t: TranslateNS<"codexhostGroups">;
 }): ReactNode {
@@ -237,6 +242,18 @@ export function GroupLinkMenu({
               }}
             >
               {t("markdown.linkMenu.download")}
+            </MenuItemButton>
+          )}
+          {linkMenu.target.kind === "web" && onOpenLinkInSidebar !== undefined && (
+            <MenuItemButton
+              icon={<IconBrowseOutlineMedium />}
+              onSelect={() => {
+                const target = linkMenu.target;
+                onClose();
+                if (target.kind === "web") onOpenLinkInSidebar(target.href);
+              }}
+            >
+              {t("markdown.linkMenu.openInCodexhost")}
             </MenuItemButton>
           )}
           <MenuItemButton
